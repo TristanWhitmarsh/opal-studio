@@ -5,7 +5,7 @@ import numpy as np
 from pathlib import Path
 import importlib.util
 
-from opal_studio import preload_conda_cuda11
+from opal_studio import preload_conda_cuda11, preload_torch_cudnn
 
 def ensure_peakdetect_scipy_compat():
     spec = importlib.util.find_spec("peakdetect")
@@ -125,6 +125,7 @@ def run_segmentation_task_pipe(conn, params, input_channels_data, stop_event=Non
             results.append((labels, params.get("override_name", "StarDist"), False))
 
         elif method == "cellpose":
+            preload_torch_cudnn()
             from cellpose import models
             import torch
             use_gpu = torch.cuda.is_available()
@@ -152,6 +153,7 @@ def run_segmentation_task_pipe(conn, params, input_channels_data, stop_event=Non
             results.append((labels, params.get("override_name", "Cellpose"), False))
 
         elif method == "omnipose":
+            preload_torch_cudnn()
             ensure_peakdetect_scipy_compat()
             from cellpose_omni import models
             import torch
@@ -175,6 +177,7 @@ def run_segmentation_task_pipe(conn, params, input_channels_data, stop_event=Non
             results.append((labels, params.get("override_name", "Omnipose"), False))
 
         elif method == "instanseg":
+            preload_torch_cudnn()
             import torch
             ensure_instanseg_py39_compat()
             

@@ -306,7 +306,7 @@ class ImageCanvas(QWidget):
         self._channel_version += 1
         self._pending_seq = self._seq
 
-        axes = img._tif.series[0].axes.upper() if img._tif else ""
+        axes = img.axes
         h, w = _get_yx(img.base_shape, axes, img.is_rgb)
         self._viewport = QRectF(0, 0, w, h)
         self._fit_viewport()
@@ -421,7 +421,7 @@ class ImageCanvas(QWidget):
         """Crop a drawn contour to the image bounds (parts outside are clipped)."""
         if not self._img:
             return points
-        axes = self._img._tif.series[0].axes.upper() if self._img._tif else ""
+        axes = self._img.axes
         ih, iw = _get_yx(self._img.base_shape, axes, self._img.is_rgb)
         return clip_polygon_to_rect(points, iw, ih)
 
@@ -479,7 +479,7 @@ class ImageCanvas(QWidget):
     def _fit_viewport(self):
         if not self._img:
             return
-        axes = self._img._tif.series[0].axes.upper() if self._img._tif else ""
+        axes = self._img.axes
         ih, iw = _get_yx(self._img.base_shape, axes, self._img.is_rgb)
         ww, wh = self.width(), self.height()
         if ww <= 0 or wh <= 0:
@@ -539,7 +539,7 @@ class ImageCanvas(QWidget):
             return
 
         level_idx = len(self._img.levels) - 1
-        axes = self._img._tif.series[0].axes.upper() if self._img._tif else ""
+        axes = self._img.axes
         h, w = _get_yx(self._img.base_shape, axes, self._img.is_rgb)
 
         req = _ViewportRequest(
@@ -805,7 +805,7 @@ class ImageCanvas(QWidget):
         if new_w < 1 or new_h < 1:
             return
         if self._img:
-            axes = self._img._tif.series[0].axes.upper() if self._img._tif else ""
+            axes = self._img.axes
             ih, iw = _get_yx(self._img.base_shape, axes, self._img.is_rgb)
             if new_w > iw * 20 or new_h > ih * 20:
                 return

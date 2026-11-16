@@ -50,7 +50,7 @@ from PySide6.QtGui import QImage
 
 from opal_studio.channel_model import Channel
 from opal_studio.image_loader import (
-    ImageData, TileCache, ZarrV3Array, get_tile, _get_yx,
+    ImageData, TileCache, ZarrV3Array, get_tile, _get_yx, _slice_array,
 )
 
 import threading
@@ -702,11 +702,10 @@ def _read_channel_slice(
                 
                 if z_arr is not None and not img.is_rgb:
                     try:
-                        if len(z_arr.shape) > 2:
-                            # typically (C, Y, X)
-                            tile = z_arr[channel, ty0:ty1, tx0:tx1]
-                        else:
-                            tile = z_arr[ty0:ty1, tx0:tx1]
+                        # By axis: channels may come first (C, Y, X), last as
+                        # samples (Y, X, S), or beside Z/T planes.
+                        tile = _slice_array(z_arr, img.axes, img.is_rgb, channel,
+                                            slice(ty0, ty1), slice(tx0, tx1))
                     except Exception as e:
                         import traceback
                         traceback.print_exc()

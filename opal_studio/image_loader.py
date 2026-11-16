@@ -1,5 +1,5 @@
 """
-Image loader for OME-TIFF and SpatialData (Zarr V3) files with pyramid support.
+Image loader for TIFF / OME-TIFF and SpatialData (Zarr V3) files with pyramid support.
 
 Uses tifffile with efficient caching and lazy page-level reading to handle
 massive multi-channel datasets without exhausting memory.  SpatialData
@@ -95,9 +95,16 @@ class ImageData:
             _, h, w = info._zarr.shape
             return info._zarr[channel_idx, 0:h, 0:w]
 
-        if channel_idx < len(info._pages):
+        # One page per channel (OME-TIFF and most plain multi-page TIFFs):
+        # a single 2-D plane, or channel + Y + X with nothing else.
+        simple = len(info.shape) == 2 or (len(info.shape) == 3 and "S" not in self.axes)
+        if (simple and channel_idx < len(info._pages)
+                and len(info._pages) == _get_num_channels(info.shape, self.axes)):
             return info._pages[channel_idx].asarray()
-        return np.zeros((1, 1), dtype=self.dtype)
+        # Anything else -- channels as samples of one page, or extra Z/T planes
+        # -- is sliced by axis (the first Z/T plane).
+        h, w = _get_yx(info.shape, self.axes, self.is_rgb)
+        return np.asarray(get_tile(self, level, channel_idx, slice(0, h), slice(0, w)))
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -163,9 +170,15 @@ class TileCache:
 # ──────────────────────────────────────────────────────────────────────────────
 
 def open_image(path: str | Path) -> ImageData:
-    """Open an OME-TIFF and return an *ImageData* (lazy — no pixels read yet)."""
+    """Open a TIFF (OME or plain) and return an *ImageData* (lazy — no pixels read yet).
+
+    Other formats Pillow can read (PNG, JPEG, ...) are loaded into memory.
+    """
     path = Path(path)
-    tif = tifffile.TiffFile(str(path))
+    try:
+        tif = tifffile.TiffFile(str(path))
+    except tifffile.TiffFileError:
+        return _open_plain_image(path)
 
     series = tif.series[0]
     base_level = series.levels[0]
@@ -174,13 +187,18 @@ def open_image(path: str | Path) -> ImageData:
     dtype = base_level.dtype
 
     # ── Detect RGB vs multi-channel ──────────────────────────────────────────
+    # Samples per pixel (axis S) are a colour image only when there are 3 or 4
+    # of them stored as colour. Plain TIFFs from other tools often keep every
+    # marker channel as a sample of one page (Y, X, C), which is multi-channel.
     is_rgb = False
-    if len(base_shape) == 3 and base_shape[-1] in (3, 4):
+    if 'S' in axes:
+        samples = base_shape[axes.index('S')]
+        photometric = getattr(series.keyframe, 'photometric', None)
+        greyscale = photometric in (tifffile.PHOTOMETRIC.MINISBLACK,
+                                    tifffile.PHOTOMETRIC.MINISWHITE)
+        is_rgb = samples in (3, 4) and (not greyscale or dtype == np.uint8)
+    elif not axes and len(base_shape) == 3 and base_shape[-1] in (3, 4):
         is_rgb = True
-    elif 'S' in axes and len(base_shape) >= 3:
-        is_rgb = True
-    elif len(base_shape) == 2:
-        is_rgb = False
 
     # ── Channel names from OME-XML ───────────────────────────────────────────
     channel_names: list[str] = []
@@ -230,6 +248,32 @@ def open_image(path: str | Path) -> ImageData:
         _tif=tif,
     )
     return img
+
+
+def _open_plain_image(path: Path) -> ImageData:
+    """Load a non-TIFF image (PNG, JPEG, BMP, ...) into memory with Pillow."""
+    from PIL import Image
+
+    with Image.open(str(path)) as im:
+        if im.mode in ("RGB", "RGBA", "P", "PA", "CMYK", "YCbCr", "LAB", "HSV"):
+            im = im.convert("RGB")
+        elif im.mode == "LA":
+            im = im.convert("L")
+        arr = np.asarray(im)
+
+    is_rgb = arr.ndim == 3
+    axes = "YXS" if is_rgb else "YX"
+    level = LevelInfo(index=0, shape=arr.shape, downsample=1.0, _cache=arr)
+    return ImageData(
+        path=path,
+        is_rgb=is_rgb,
+        channel_names=[] if is_rgb else ["Channel 0"],
+        levels=[level],
+        dtype=arr.dtype,
+        base_shape=arr.shape,
+        axes=axes,
+        _tif=None,
+    )
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -991,12 +1035,35 @@ def _extract_channel_names(tif: tifffile.TiffFile, base_shape: tuple, axes: str)
                 return names
     except Exception:
         pass
+    # ImageJ hyperstacks keep a label per slice, channels varying fastest.
+    try:
+        labels = (tif.imagej_metadata or {}).get("Labels")
+        if labels and len(labels) >= n_channels:
+            names = [str(x).strip() for x in labels[:n_channels]]
+            if all(names):
+                return names
+    except Exception:
+        pass
+    # Other tools (e.g. steinbock, MCD exports) name each page.
+    try:
+        pages = tif.series[0].pages
+        if len(pages) == n_channels and n_channels > 1:
+            names = []
+            for page in pages:
+                tag = page.tags.get("PageName") if page is not None else None
+                names.append(str(tag.value).strip() if tag is not None else "")
+            if all(names):
+                return names
+    except Exception:
+        pass
     return [f"Channel {i}" for i in range(n_channels)]
 
 
 def _get_num_channels(shape: tuple, axes: str) -> int:
     if axes and "C" in axes:
         return shape[axes.index("C")]
+    if axes and "S" in axes:   # channels stored as samples of one page
+        return shape[axes.index("S")]
     if len(shape) == 2:
         return 1
     if len(shape) == 3:

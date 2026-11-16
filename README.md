@@ -122,13 +122,16 @@ its licence.
 
 Opal Studio can open:
 
-- OME-TIFF and TIFF image files, including multichannel and pyramidal data.
+- OME-TIFF and plain TIFF image files, including multichannel and pyramidal data. Plain TIFFs may store channels as separate pages, as samples of one page (Y, X, C), or as an ImageJ hyperstack; for stacks with Z or T planes the first plane is shown.
+- PNG, JPEG and BMP images.
 - SpatialData directories containing Zarr V3 image groups under `images/`.
 - RGB-style TIFF series for brightfield/H&E viewing.
 - Imported mask and cell label maps from OME-TIFF files.
 - Phenotyping definitions from CSV files.
 
-For OME-TIFF, channel names are read from OME metadata when available. For SpatialData, channel names are read from OME-Zarr metadata and can be enriched from `extras/mcd_schema.xml` when present.
+Image files, SpatialData folders and Opal Studio projects (`.zarr`) can also be opened by dragging them onto the window.
+
+Channel names are read from OME metadata, ImageJ labels or TIFF page names when available. For SpatialData, channel names are read from OME-Zarr metadata and can be enriched from `extras/mcd_schema.xml` when present.
 
 ## Project Format (SpatialData)
 
@@ -280,7 +283,7 @@ The simplification control reduces polygon point density. Existing region vertic
 
 | Menu action | Purpose |
 | --- | --- |
-| `Open Image...` | Open OME-TIFF/TIFF image data. |
+| `Open Image...` | Open OME-TIFF, TIFF, PNG or JPEG image data. |
 | `Open SpatialData...` | Open a SpatialData root directory. |
 | `Load Masks...` | Import label masks from OME-TIFF/TIFF. |
 | `Load Cells...` | Import cell/positivity label maps from OME-TIFF/TIFF. |

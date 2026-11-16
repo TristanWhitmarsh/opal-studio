@@ -260,6 +260,25 @@ def _simple_merge_masks(masks: list[np.ndarray]) -> np.ndarray:
     return result
 
 
+_IMAGE_SUFFIXES = {".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp"}
+_IMAGE_FILTER = "*.ome.tif *.ome.tiff *.tif *.tiff *.png *.jpg *.jpeg *.bmp"
+
+
+def _zarr_folder_kind(path: Path) -> str | None:
+    """'project' for an Opal Studio project, 'spatialdata' for another
+    SpatialData folder, None for anything else."""
+    import json
+    try:
+        meta = json.loads((path / "zarr.json").read_text())
+        if "opal_studio" in meta.get("attributes", {}):
+            return "project"
+    except Exception:
+        pass
+    if (path / "images").is_dir():
+        return "spatialdata"
+    return None
+
+
 class MainWindow(QMainWindow):
     """Top-level window for Opal Studio."""
 
@@ -287,6 +306,8 @@ class MainWindow(QMainWindow):
         print("DEBUG: MainWindow initializing...")
         self.setWindowTitle(_APP_TITLE)
         self.resize(1400, 900)
+        # Images, SpatialData folders and projects can be dropped onto the window.
+        self.setAcceptDrops(True)
 
         # Data model
         self._channel_model = ChannelListModel()
@@ -574,8 +595,66 @@ class MainWindow(QMainWindow):
         file_menu.addAction(quit_act)
 
     def _on_open(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Open Image", "", "Images (*.ome.tiff *.tiff *.tif *.png *.jpg);;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, "Open Image", "", f"Images ({_IMAGE_FILTER});;All files (*)")
         if path: self._load_image(path)
+
+    # ── Drag and drop ─────────────────────────────────────────────────────────
+    @staticmethod
+    def _dropped_path(event) -> str | None:
+        """The single local file or folder being dragged, if there is one."""
+        mime = event.mimeData()
+        if not mime.hasUrls():
+            return None
+        urls = [u for u in mime.urls() if u.isLocalFile()]
+        if len(urls) != 1:
+            return None
+        return urls[0].toLocalFile().rstrip("/\\") or None
+
+    def dragEnterEvent(self, event):
+        if self._dropped_path(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if self._dropped_path(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        path = self._dropped_path(event)
+        if not path:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        # Load after the drop returns, so the drag source (e.g. a file manager)
+        # isn't left waiting while a large image opens.
+        QTimer.singleShot(0, lambda: self._open_path(path))
+
+    def _open_path(self, path: str):
+        """Open whatever *path* is: an image file, a project or a SpatialData folder."""
+        p = Path(path)
+        if p.is_dir():
+            kind = _zarr_folder_kind(p)
+            if kind == "project":
+                self._load_project(str(p))
+            elif kind == "spatialdata":
+                self._load_spatialdata(str(p))
+            else:
+                QMessageBox.warning(
+                    self, "Open",
+                    f"{p.name} is not an Opal Studio project or a SpatialData folder.")
+        elif p.is_file():
+            if p.name.lower() == "zarr.json":   # dropped the folder's metadata file
+                self._open_path(str(p.parent))
+            elif p.suffix.lower() in _IMAGE_SUFFIXES:
+                self._load_image(str(p))
+            else:
+                QMessageBox.warning(
+                    self, "Open",
+                    f"Can't open {p.name}. Drop an image ({', '.join(sorted(_IMAGE_SUFFIXES))}), "
+                    "a project (.zarr) or a SpatialData folder.")
 
     def _on_open_spatialdata(self):
         """Let the user pick a SpatialData root directory, then load it."""
@@ -1018,7 +1097,8 @@ class MainWindow(QMainWindow):
                         
                 if not coordinates: continue
                 
-                # QuPath standard expects "detection" or "annotation". "detection" is standard for cells.
+                # Cells are QuPath detections, unnamed like QuPath's own. The label ID
+                # goes in the measurement table rather than the Hierarchy view.
                 feature = {
                     "type": "Feature",
                     "geometry": {
@@ -1027,7 +1107,7 @@ class MainWindow(QMainWindow):
                     },
                     "properties": {
                         "objectType": "detection",
-                        "name": f"{label_id}"
+                        "measurements": {"Label": int(label_id)}
                     }
                 }
                 
@@ -2427,7 +2507,7 @@ class MainWindow(QMainWindow):
             return chosen or None
         chosen, _ = QFileDialog.getOpenFileName(
             self, "Locate Original Image", "",
-            "Images (*.ome.tiff *.tiff *.tif *.png *.jpg);;All files (*)")
+            f"Images ({_IMAGE_FILTER});;All files (*)")
         return chosen or None
 
     def _restore_session_state(self, doc) -> None:
