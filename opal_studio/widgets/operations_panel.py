@@ -439,12 +439,7 @@ class _VResizeHandle(QFrame):
         self._drag_start_h = None
 
 
-_BRIGHTFIELD_PRESETS = [
-    "H&E", "IHC", "Aperio CS2", "Hamamatsu XR", "Hamamatsu S360",
-    "Leica GT450", "3DHistech Pannoramic Scan II", "CyteFinder",
-    "Axioscan 7", "Orion", "Masson Trichrome", "PAS",
-    "Jones Silver", "Toluidine Blue",
-]
+from opal_studio.core.preprocess import BRIGHTFIELD_PRESETS as _BRIGHTFIELD_PRESETS  # noqa: E402
 
 
 class BrightfieldTab(QWidget):

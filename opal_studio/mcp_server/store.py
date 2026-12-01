@@ -100,6 +100,10 @@ class Store:
         hits = [l for l in pool if r.casefold() in l.name.casefold()]
         if len(hits) == 1:
             return hits[0]
+        # "DNA" once "191Ir_DNA_Median1" exists: the one original channel wins.
+        originals = [l for l in hits if l.kind == "channel"]
+        if len(originals) == 1:
+            return originals[0]
         if len(hits) > 1:
             raise ValueError(f"{ref!r} matches several {what}s: "
                              + ", ".join(f"{l.id} {l.name}" for l in hits[:12]))

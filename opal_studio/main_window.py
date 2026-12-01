@@ -1413,6 +1413,7 @@ class MainWindow(QMainWindow):
         if not self._image: return
         def _run():
             try:
+                from opal_studio.core.preprocess import apply_filter, equalize, merge
                 if params.get("is_merge"):
                     idx1 = params["channel1_index"]
                     idx2 = params["channel2_index"]
@@ -1429,8 +1430,7 @@ class MainWindow(QMainWindow):
                     else:
                         data2 = self._image.get_full_channel_data(ch2.index, level=0).astype(np.float32)
                         
-                    x = (data1 + data2) / 2.0
-                    suffix = "_Merge"
+                    x, suffix = merge(data1, data2)
                     original_name = f"{ch1.name}_{ch2.name}"
                 else:
                     idx = params["channel_index"]
@@ -1444,88 +1444,10 @@ class MainWindow(QMainWindow):
                         data = self._image.get_full_channel_data(ch.index, level=0).astype(np.float32)
                     
                     if params.get("is_filter"):
-                        filter_type = params["filter_type"]
-                        
-                        if filter_type == 'median':
-                            filter_value = params["filter_value"]
-                            suffix = "_Median"
-                            # Use a disk/elliptical footprint for smoother results
-                            footprint = disk(max(1, filter_value // 2))
-                            x = ndi.median_filter(data, footprint=footprint, mode='reflect')
-                        elif filter_type == 'opening':
-                            filter_value = params["filter_value"]
-                            suffix = "_Open"
-                            # The user expects this filter to perform noise removal (subtraction).
-                            # Mathematically, this is an Opening operation.
-                            x = opening(data, footprint=disk(max(1, filter_value // 2)))
-                        elif filter_type == 'clahe':
-                            from skimage import exposure
-                            suffix = "_Equal"
-                            
-                            # 1. Get raw values at percentiles for rescaling
-                            p_low_val = np.percentile(data, params["p_low"])
-                            p_high_val = np.percentile(data, params["p_high"])
-                            diff = p_high_val - p_low_val if p_high_val > p_low_val else 1.0
-                            
-                            # 2. Normalize to [0, 1]
-                            x = (data - p_low_val) / diff
-                            x = np.clip(x, 0.0, 1.0)
-                            
-                            # 3. Apply CLAHE
-                            if params["apply_clahe"]:
-                                x = exposure.equalize_adapthist(x, kernel_size=params["clahe_kernel"], clip_limit=params["clahe_clip"]).astype(np.float32)
-                            
-                            # 4. Rescale back to original intensity range
-                            x = x * diff + p_low_val
-                        elif filter_type == 'subtract background':
-                            from scipy.ndimage import gaussian_filter
-                            from skimage.restoration import rolling_ball
-                            suffix = "_BkgSub"
-                            sigma = params["sigma"]
-                            radius = params["radius"]
-                            image_gauss = gaussian_filter(data, sigma)
-                            bkg = rolling_ball(image_gauss, radius=radius)
-                            x = data - bkg
-                        elif filter_type == 'remove hotpixels':
-                            from opal_studio.remove_hotpixels import run as remove_hotpixels_run
-                            x = remove_hotpixels_run(
-                                data,
-                                threshold=params["threshold"],
-                                npass=params["npass"],
-                                filter_size=params["filter_size"],
-                            )
-                            suffix = "_Hotpix"
-                        elif filter_type == 'intensity rescale':
-                            from skimage import exposure
-                            p1 = params["p1"]
-                            p2 = params["p2"]
-                            p2_val, p98_val = np.percentile(data, (p1, p2))
-                            x = exposure.rescale_intensity(data, in_range=(p2_val, p98_val))
-                            suffix = "_Rescale"
-                        else:
-                            suffix = f"_{filter_type.capitalize()}"
-                            x = data
+                        x, suffix = apply_filter(data, params["filter_type"], params)
                     else:
-                        from csbdeep.utils import normalize
-                        from skimage import exposure
-                        suffix = "_Equal"
-                        
-                        # 1. Get raw values at percentiles for rescaling
-                        p_low_val = np.percentile(data, params["p_low"])
-                        p_high_val = np.percentile(data, params["p_high"])
-                        diff = p_high_val - p_low_val if p_high_val > p_low_val else 1.0
-                        
-                        # 2. Normalize to [0, 1]
-                        x = (data - p_low_val) / diff
-                        x = np.clip(x, 0.0, 1.0)
-                        
-                        # 3. Apply CLAHE
-                        if params["apply_clahe"]:
-                            x = exposure.equalize_adapthist(x, kernel_size=params["clahe_kernel"], clip_limit=params["clahe_clip"]).astype(np.float32)
-                        
-                        # 4. Rescale back to original intensity range
-                        x = x * diff + p_low_val
-                
+                        x, suffix = equalize(data, params)
+
                 # Same display range and starting limits as an image channel.
                 self.preprocessingResultReady.emit(original_name, suffix, x, display_range(x))
             except Exception as e:
@@ -1554,20 +1476,16 @@ class MainWindow(QMainWindow):
 
         def _run():
             try:
-                import json
-                from multiplex2brightfield import convert
-                from multiplex2brightfield.configuration_presets import GetConfiguration
+                from opal_studio.core.preprocess import brightfield
 
                 config_json = params.get("config_json")
                 if config_json:
+                    import json
                     try:
-                        config = json.loads(config_json)
+                        json.loads(config_json)
                     except json.JSONDecodeError as e:
                         self.segmentationError.emit(f"Invalid config JSON: {e}")
                         return
-                else:
-                    preset = params.get("preset", "H&E")
-                    config = GetConfiguration(preset)
 
                 channel_names = []
                 channels_data = []
@@ -1586,18 +1504,7 @@ class MainWindow(QMainWindow):
                     self.segmentationError.emit("No image channels found for brightfield generation.")
                     return
 
-                # convert expects (n_slices, n_channels, H, W); single slice = (1, C, H, W)
-                imc_image = np.stack(channels_data, axis=0)[np.newaxis]
-
-                result = convert(
-                    imc_image,
-                    output_filename=None,
-                    channel_names=channel_names,
-                    config=config,
-                    AI_enhancement=False,
-                )
-                # result: (1, 3, H, W) -> (H, W, 3) uint8
-                rgb = np.transpose(result[0], (1, 2, 0)).astype(np.uint8)
+                rgb = brightfield(channel_names, channels_data, params.get("preset", "H&E"), config_json)
                 self.brightfieldResultReady.emit(rgb)
 
             except Exception as e:
