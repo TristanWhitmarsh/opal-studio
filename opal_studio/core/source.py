@@ -56,12 +56,22 @@ class ImageDataSource:
         self.dtype = np.dtype(img.dtype)
         self.pixel_size = pixel_size
 
-    def read(self, channel: int, ys: slice, xs: slice) -> np.ndarray:
+    @property
+    def n_levels(self) -> int:
+        return len(self._img.levels)
+
+    def level_shape(self, level: int) -> tuple[int, int]:
+        from opal_studio.image_loader import _get_yx
+        info = self._img.levels[level]
+        return tuple(int(v) for v in _get_yx(info.shape, self._img.axes, self._img.is_rgb))
+
+    def read(self, channel: int, ys: slice, xs: slice, level: int = 0) -> np.ndarray:
         """Read only the window, from the file's chunked store.
 
         Not through get_tile: for the viewer, get_tile loads a whole level of up
         to 128 MB into memory on first use and keeps it there. Here only the
-        chunks under the window are read.
+        chunks under the window are read. *level* is a pyramid level (0 = full
+        resolution); the window is in that level's pixels.
         """
         from opal_studio.image_loader import ZarrV3Array, _slice_array, get_tile
         if self.is_rgb:
@@ -69,17 +79,19 @@ class ImageDataSource:
         if not 0 <= channel < len(self.channel_names):
             raise IndexError(f"channel {channel} out of range")
         img = self._img
-        level = img.levels[0]
-        if level._cache is not None:          # already in memory (PNG, JPEG, ...)
-            return np.asarray(_slice_array(level._cache, img.axes, img.is_rgb, channel, ys, xs))
-        if isinstance(level._zarr, ZarrV3Array):          # SpatialData
-            return np.asarray(level._zarr[channel, ys, xs])
-        if level._zarr is not None:                       # TIFF through tifffile's zarr store
+        if not 0 <= level < len(img.levels):
+            raise IndexError(f"level {level} out of range: the image has {len(img.levels)}")
+        info = img.levels[level]
+        if info._cache is not None:          # already in memory (PNG, JPEG, ...)
+            return np.asarray(_slice_array(info._cache, img.axes, img.is_rgb, channel, ys, xs))
+        if isinstance(info._zarr, ZarrV3Array):           # SpatialData
+            return np.asarray(info._zarr[channel, ys, xs])
+        if info._zarr is not None:                        # TIFF through tifffile's zarr store
             try:
-                return np.asarray(_slice_array(level._zarr, img.axes, img.is_rgb, channel, ys, xs))
+                return np.asarray(_slice_array(info._zarr, img.axes, img.is_rgb, channel, ys, xs))
             except Exception:
                 pass
-        return np.asarray(get_tile(img, 0, channel, ys, xs))
+        return np.asarray(get_tile(img, level, channel, ys, xs))
 
     def close(self) -> None:
         tif = getattr(self._img, "_tif", None)
