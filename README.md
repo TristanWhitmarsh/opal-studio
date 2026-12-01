@@ -86,14 +86,17 @@ Notes:
 
 #### Models
 
-Model weights are not part of the package — they come to about 640 MB. They are
-downloaded automatically the first time they are needed:
+Model weights are not part of the package — they come to about 640 MB, plus 1 GB
+for the four Mask R-CNN models. They are downloaded automatically the first time
+they are needed:
 
 - **Opal Studio's own models** (cell positivity, and the IMC / General segmentation
   models) come from the [`models-v1` release](https://github.com/TristanWhitmarsh/opal-studio/releases/tag/models-v1)
   of this repository.
 - **StarDist, Cellpose and InstanSeg** fetch their own pretrained models into their own
   caches, from their own sources.
+- **Mask R-CNN** uses nucleAIzer's pretrained models (CC BY 4.0), downloaded from
+  [nucleAIzer's Zenodo record](https://zenodo.org/records/6800341).
 
 Downloaded models are stored inside the installed package, in `opal_studio/models/`
 under your environment's `site-packages` — next to the code, so nothing is left
@@ -342,6 +345,7 @@ Open **Segmentation** in the right panel. Choose a region mode, a target mode, a
 | **StarDist** | One channel, pretrained or local model, probability threshold, NMS threshold. | Nuclear segmentation with star-convex objects. |
 | **Cellpose** | nuclei/cyto/cyto2/cyto3 or local model, diameter, cell probability threshold, flow threshold. `nuclei` and local models take one channel; `cyto`, `cyto2` and `cyto3` take a membrane (or cytoplasm) channel and an optional nuclear channel. Changing the model resets the parameters to its defaults (diameter 6.5 for `nuclei`, 30 for the cyto models). | Flexible cell or nuclei segmentation. |
 | **Omnipose** | One channel, specialized Omnipose/custom model, diameter, mask threshold, flow threshold. | Bacteria, elongated objects, plant cells, worms, and other non-round shapes. |
+| **Mask R-CNN** | One channel or the brightfield RGB scan, a nucleAIzer model (General nucleus; Tissue nucleus H&E or IHC for brightfield; Fluorescent cytoplasm, which also takes an optional nuclear channel), pixel size, object diameter in µm, smoothing, minimum confidence, NMS threshold, optional hole filling and largest-component cleanup. The image is rescaled so objects of the given diameter match the size the model was trained at, then segmented in overlapping tiles with live progress. Smoothing (σ = 1 by default for channels) matters for noisy, low-resolution channels such as IMC. | Nuclei in fluorescence and in H&E/IHC brightfield scans at any resolution; whole cells from a cytoplasm stain. |
 
 Nuclei and cell layers from the same run are segmented independently: a cell can contain no nucleus or several, and a nucleus and a cell with the same label number are not related.
 

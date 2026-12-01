@@ -16,6 +16,11 @@ Two kinds of model, handled differently:
   fetch it by name. It is fetched here instead — still from InstanSeg's own release,
   never re-hosted.
 
+* **nucleAIzer's Mask R-CNN weights** — the Mask R-CNN code is vendored in
+  ``opal_studio.maskrcnn``, so there is no library to fetch these. They are
+  downloaded here from nucleAIzer's own Zenodo record (CC BY 4.0), as single
+  ``.h5`` files checked against the MD5 Zenodo publishes.
+
 Downloaded models go into ``models/`` inside the installed package, next to the
 code, so nothing is scattered elsewhere on the machine. ``OPAL_STUDIO_MODELS``
 overrides the location if it is set — for shared storage on a cluster, say.
@@ -64,11 +69,24 @@ class ModelSpec:
     name: str       # label shown in the dropdown
     source: str
     licence: str
+    #: Set for a model published as one bare file rather than a zip: the name it
+    #: is saved under inside the model's folder, and the MD5 it must match.
+    filename: Optional[str] = None
+    md5: Optional[str] = None
 
 
 def _own(key: str, method: str, name: str) -> ModelSpec:
     asset = key.replace("/", "-") + ".zip"
     return ModelSpec(key, f"{RELEASE_URL}/{asset}", method, name, "Opal Studio", "MIT")
+
+
+#: nucleAIzer's pretrained Mask R-CNN weights (Hollandi et al., Cell Systems 2020).
+NUCLEAIZER_RECORD = "https://zenodo.org/records/6800341/files"
+
+
+def _nucleaizer(key: str, name: str, filename: str, md5: str) -> ModelSpec:
+    return ModelSpec(key, f"{NUCLEAIZER_RECORD}/{filename}?download=1", "maskrcnn",
+                     name, "nucleAIzer", "CC BY 4.0", filename, md5)
 
 
 MODELS: dict[str, ModelSpec] = {m.key: m for m in [
@@ -84,6 +102,14 @@ MODELS: dict[str, ModelSpec] = {m.key: m for m in [
         "https://github.com/instanseg/instanseg/releases/download/"
         "instanseg_models_v0.1.2/single_channel_nuclei.zip",
         "instanseg", "single_channel_nuclei", "InstanSeg", "Apache-2.0"),
+    _nucleaizer("maskrcnn/general_nucleus", "General nucleus",
+                "mask_rcnn_general.h5", "28e16be39bec1c8d76893322c04924df"),
+    _nucleaizer("maskrcnn/tissue_nucleus_H_E", "Tissue nucleus H&E",
+                "mask_rcnn_tissue_pink.h5", "dc452cfc68acca28ef45e0c729c6c97f"),
+    _nucleaizer("maskrcnn/tissue_nucleus_IHC", "Tissue nucleus IHC",
+                "mask_rcnn_tissue_bluebrown.h5", "f2b3e5736e2402d35175b7a6e5f8e702"),
+    _nucleaizer("maskrcnn/fluorescent_cytoplasm", "Fluorescent cytoplasm",
+                "mask_rcnn_cytoplasm.h5", "1d5f6562cade3380f92ef46c6c0cf9a9"),
 ]}
 
 #: The positivity CNN inside the ``cellpos`` model.
@@ -236,6 +262,37 @@ def _install(archive: Path, target: Path) -> None:
         shutil.rmtree(staging, ignore_errors=True)
 
 
+def _md5(path: Path) -> str:
+    import hashlib
+    digest = hashlib.md5()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _install_file(download: Path, target: Path, spec: ModelSpec) -> None:
+    """Verify a bare-file download and move it into *target* as the model's folder.
+
+    The folder is assembled beside its final place and moved there in one step,
+    as an archive is, so a model folder is either complete or absent.
+    """
+    if spec.md5:
+        got = _md5(download)
+        if got != spec.md5:
+            raise DownloadError(f"checksum mismatch (MD5 {got}, expected {spec.md5})")
+    staging = target.parent / f".{target.name}.installing"
+    shutil.rmtree(staging, ignore_errors=True)
+    try:
+        staging.mkdir(parents=True)
+        os.replace(download, staging / spec.filename)
+        if target.exists():
+            shutil.rmtree(target) if target.is_dir() else target.unlink()
+        os.replace(staging, target)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
 #: Seconds to wait before each retry. GitHub's release downloads fail
 #: intermittently with an immediate 504 that clears within seconds — measured on
 #: this project's own release, assets needed two or three tries a few seconds
@@ -280,7 +337,10 @@ def download(key: str, progress: Optional[Progress] = None,
     for attempt in range(1, attempts + 1):
         try:
             _fetch(spec.url, part, progress)
-            _install(part, target)
+            if spec.filename:
+                _install_file(part, target, spec)
+            else:
+                _install(part, target)
             return target
         except Exception as exc:        # server error, network drop, truncation, bad CRC
             last = exc
@@ -316,8 +376,8 @@ def ensure(key: str, progress: Optional[Progress] = None) -> Path:
 def entrypoint(key: str, path: Path) -> Path:
     """What a segmentation method loads from an installed model folder.
 
-    StarDist and InstanSeg load a folder; Cellpose and Mesmer load one file inside
-    it; the positivity model is a single named file.
+    StarDist and InstanSeg load a folder; Cellpose, Mesmer and Mask R-CNN load one
+    file inside it; the positivity model is a single named file.
     """
     method = key.split("/", 1)[0]
     if key == "cellpos":
@@ -332,6 +392,12 @@ def entrypoint(key: str, path: Path) -> Path:
         if not keras:
             raise DownloadError(f"no .keras file in {path}")
         return keras[0]
+    if method == "maskrcnn" and path.is_dir():
+        # Keras .h5 weights for Matterport's Mask R-CNN (ResNet-101, two classes).
+        weights = sorted(path.glob("*.h5"))
+        if not weights:
+            raise DownloadError(f"no .h5 weights file in {path}")
+        return max(weights, key=lambda p: p.stat().st_size)
     if method == "cellpose" and path.is_dir():
         # A Cellpose model is one extension-less weights file; skip anything that
         # is plainly documentation or an image.

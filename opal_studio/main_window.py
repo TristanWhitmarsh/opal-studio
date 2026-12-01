@@ -1799,9 +1799,10 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(dlg)
         info = QLabel(
             f"Models are saved to:\n{model_store.models_dir()}\n\n"
-            "Opal Studio's own models come from its GitHub release; StarDist, "
-            "Cellpose and InstanSeg fetch their pretrained models into their own "
-            "caches. Anything already present is skipped.")
+            "Opal Studio's own models come from its GitHub release, and the Mask "
+            "R-CNN models from nucleAIzer's Zenodo record; StarDist, Cellpose and "
+            "InstanSeg fetch their pretrained models into their own caches. "
+            "Anything already present is skipped.")
         info.setWordWrap(True)
         lay.addWidget(info)
         log = QPlainTextEdit()
@@ -2520,7 +2521,7 @@ class MainWindow(QMainWindow):
         # Pixel size → segmentation tabs that expose a _pixel_size field
         ps = session.get("pixel_size")
         if ps:
-            for attr in ("_instanseg_tab", "_mesmer_tab"):
+            for attr in ("_instanseg_tab", "_mesmer_tab", "_maskrcnn_tab"):
                 tab = getattr(self._ops_panel, attr, None)
                 field = getattr(tab, "_pixel_size", None)
                 if field is not None:
@@ -2612,7 +2613,8 @@ class MainWindow(QMainWindow):
                     "omnipose": "Omnipose",
                     "instanseg": "InstanSeg",
                     "watershed": "Watershed",
-                    "mesmer": "Mesmer"
+                    "mesmer": "Mesmer",
+                    "maskrcnn": "Mask R-CNN",
                 }
                 override_name = method_names.get(method, "Mask")
                 x = None

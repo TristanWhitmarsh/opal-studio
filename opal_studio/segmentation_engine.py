@@ -61,25 +61,34 @@ def _postprocess_labels(labels, fill_holes=False, keep_largest=False):
     if not (fill_holes or keep_largest):
         return labels
     
-    from scipy.ndimage import binary_fill_holes, label as cc_label
+    from scipy.ndimage import binary_fill_holes, find_objects, label as cc_label
     new_labels = np.zeros_like(labels)
-    unique_ids = np.unique(labels)
-    
-    for idx in unique_ids:
-        if idx == 0: continue
-        mask = (labels == idx)
-        
+    H, W = labels.shape[:2]
+
+    # Each object is worked on inside its bounding box grown by one pixel. Outside
+    # the box there is only background for that object, so its holes and its
+    # connected components are the same as over the whole image — at a fraction
+    # of the cost when there are thousands of objects.
+    ids = labels if np.issubdtype(labels.dtype, np.integer) else labels.astype(np.int64)
+    for idx, box in enumerate(find_objects(ids), start=1):
+        if box is None:
+            continue
+        ys, xs = box
+        y0, y1 = max(ys.start - 1, 0), min(ys.stop + 1, H)
+        x0, x1 = max(xs.start - 1, 0), min(xs.stop + 1, W)
+        mask = labels[y0:y1, x0:x1] == idx
+
         if fill_holes:
             mask = binary_fill_holes(mask)
-            
+
         if keep_largest:
             labeled_comp, num = cc_label(mask)
             if num > 1:
                 sizes = np.bincount(labeled_comp.ravel())
                 largest = sizes[1:].argmax() + 1
                 mask = (labeled_comp == largest)
-        
-        new_labels[mask] = idx
+
+        new_labels[y0:y1, x0:x1][mask] = idx
     return new_labels
 
 def run_segmentation_task_pipe(conn, params, input_channels_data, stop_event=None):
@@ -393,6 +402,61 @@ def run_segmentation_task_pipe(conn, params, input_channels_data, stop_event=Non
                         results.append((labels_tensor[c], "InstanSeg Cells", False))
                 else:
                     results.append((labels_tensor, "InstanSeg", False))
+
+        elif method == "maskrcnn":
+            preload_conda_cuda11()
+            # The Mask R-CNN graph makes TensorFlow's cost estimator print a page
+            # of harmless warnings per run; keep the console readable.
+            os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+            from opal_studio import maskrcnn_segmentation as mrcnn
+
+            weights = params.get("model_path")
+            if not weights or not os.path.isfile(weights):
+                raise ValueError(f"No Mask R-CNN weights at {weights!r}.")
+            name = params.get("model_name", "Mask R-CNN")
+            # Diameter is given in micrometres; the network works in pixels.
+            diameter = float(params.get("diameter", 8.0)) / float(params.get("pixel_size", 1.0) or 1.0)
+            if diameter < 1.0:
+                raise ValueError(f"A diameter of {diameter:.2f} px is too small to segment.")
+
+            channels = mrcnn.smooth(list(input_channels_data), params.get("smoothing", 0.0))
+            rgb = mrcnn.to_rgb8(channels)
+            offset_y = params.get("crop_offset_y", 0)
+            offset_x = params.get("crop_offset_x", 0)
+            full_shape = params.get("full_shape") or list(rgb.shape[:2])
+            preview = params.get("override_name", "Mask R-CNN")
+
+            def on_tile(done, total, y0, x0, y1, x1, tile_labels):
+                conn.send({
+                    "type": "tile_update",
+                    "tile_idx": done - 1,
+                    "n_tiles": total,
+                    "y0": y0 + offset_y, "x0": x0 + offset_x,
+                    "y1": y1 + offset_y, "x1": x1 + offset_x,
+                    "tile_labels": tile_labels.copy(),
+                    "full_shape": full_shape,
+                    "name": preview,
+                    "is_cell_mask": False,
+                    "target_mode": params.get("target_mode", "new"),
+                    "target_mask_index": params.get("target_mask_index"),
+                })
+
+            print(f"[Mask R-CNN] '{name}' ({os.path.basename(weights)}), "
+                  f"{len(input_channels_data)} input(s), diameter {diameter:.1f} px, "
+                  f"smoothing {params.get('smoothing', 0.0)}…", flush=True)
+            labels = mrcnn.segment(
+                rgb, weights, diameter,
+                confidence=params.get("confidence", 0.5),
+                nms_threshold=params.get("nms_threshold", 0.35),
+                on_tile=on_tile,
+                should_stop=(stop_event.is_set if stop_event is not None else None))
+            if labels is None:
+                conn.send({"type": "cancelled"})
+                return
+            labels = _postprocess_labels(labels,
+                                         fill_holes=params.get("fill_holes", False),
+                                         keep_largest=params.get("keep_largest", False))
+            results.append((labels, f"Mask R-CNN ({name})", False))
 
         elif method == "mesmer":
             preload_conda_cuda11()

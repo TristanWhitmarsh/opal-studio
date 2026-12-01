@@ -1,7 +1,7 @@
 # Models
 
-Opal Studio uses two kinds of model weights. Neither is included in the Python
-package; both are downloaded the first time they are needed.
+Opal Studio uses three kinds of model weights. None is included in the Python
+package; all are downloaded the first time they are needed.
 
 ## Opal Studio's own models
 
@@ -47,6 +47,36 @@ models — [arXiv:2408.15954](https://doi.org/10.48550/arXiv.2408.15954) for bri
 nuclei and [bioRxiv 2024.09.04.611150](https://doi.org/10.1101/2024.09.04.611150) for
 fluorescence. The StarDist, Cellpose and DeepCell papers apply likewise.
 
+## nucleAIzer's Mask R-CNN models
+
+The **Mask R-CNN** tab runs Matterport's Mask R-CNN (ResNet-101 FPN), whose code is
+vendored in `opal_studio/maskrcnn/` (MIT, from the TensorFlow 2 port at
+[akTwelve/Mask_RCNN](https://github.com/akTwelve/Mask_RCNN)) because no maintained
+package runs it on TensorFlow 2.8. Its weights are nucleAIzer's, downloaded from
+nucleAIzer's own [Zenodo record](https://zenodo.org/records/6800341) into
+`<models>/maskrcnn/` and checked against the MD5 Zenodo publishes. Licence:
+**CC BY 4.0** — commercial use is allowed, with attribution.
+
+| Model | File | Trained on |
+|---|---|---|
+| General nucleus | `mask_rcnn_general.h5` | Fluorescent nuclei, and nuclei in brightfield tissue |
+| Tissue nucleus H&E | `mask_rcnn_tissue_pink.h5` | Nuclei in H&E scans |
+| Tissue nucleus IHC | `mask_rcnn_tissue_bluebrown.h5` | Nuclei in IHC scans |
+| Fluorescent cytoplasm | `mask_rcnn_cytoplasm.h5` | Whole cells: cytoplasm in red/green, nuclei in blue |
+
+Each file is 256 MB. nucleAIzer's `mask_rcnn_presegmentation.h5` is not offered:
+it is the same file as its `mask_rcnn_fluo_simple.h5`, a Kaggle pre-segmentation
+model with no object size to scale images to.
+
+The weights were trained at one object size, 80 px across, so Opal Studio rescales
+the image by that size over the diameter you give (in µm, with the pixel size) and
+segments it in overlapping tiles. nucleAIzer's own pipeline adds style transfer and
+U-Net refinement on top of these weights; Opal Studio uses the Mask R-CNN alone.
+
+**Citation.** Hollandi R. *et al.* nucleAIzer: a parameter-free deep learning
+framework for nucleus segmentation using image style transfer. *Cell Systems* 10,
+453–458 (2020). [doi:10.1016/j.cels.2020.04.003](https://doi.org/10.1016/j.cels.2020.04.003)
+
 **StarDist `2D_versatile_he`.** The model archive carries no licence of its own. It
 was trained on the MoNuSeg and TNBC datasets, whose terms are worth checking before
 commercial use.
@@ -79,4 +109,7 @@ engine's model list:
 - Cellpose — a folder containing the weights file
 - InstanSeg — a folder with `model_weights.pth` and `experiment_log.csv`, or `instanseg.pt`
 - Mesmer — a folder containing a `.keras` file
+- Mask R-CNN — a folder containing a Matterport Mask R-CNN `.h5` weights file with a
+  ResNet-101 backbone and two classes (background and object), trained with objects
+  80 px across
 - Omnipose — the weights file itself, under `<models>/omnipose/`

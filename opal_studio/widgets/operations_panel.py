@@ -1459,6 +1459,218 @@ class MesmerTab(QWidget):
 
         self.runRequested.emit(params)
 
+class MaskRCNNTab(QWidget):
+    """Sub-widget for Mask R-CNN segmentation, with nucleAIzer's pretrained weights."""
+    runRequested = Signal(dict)
+
+    BRIGHTFIELD = "Brightfield (RGB)"
+    #: Models trained on brightfield RGB scans only.
+    RGB_MODELS = {"Tissue nucleus H&E", "Tissue nucleus IHC"}
+    #: Models trained on fluorescence only.
+    CHANNEL_MODELS = {"Fluorescent cytoplasm"}
+    #: The cytoplasm model takes a cytoplasm channel and, optionally, a nuclear one.
+    CYTOPLASM = "Fluorescent cytoplasm"
+    #: Typical object diameter in micrometres: a nucleus, or a whole cell.
+    NUCLEUS_UM, CELL_UM = 7.0, 40.0
+
+    def __init__(self, channel_model, parent=None):
+        super().__init__(parent)
+        self._channel_model = channel_model
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(6)
+
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(8)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setHorizontalSpacing(4)
+
+        self._channel_combo = QComboBox()
+        self._channel_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._channel_combo.setMinimumWidth(50)
+        self._channel_combo.setToolTip(
+            "The image to segment: one channel (nuclei, or cytoplasm for the cytoplasm "
+            "model), or the brightfield RGB scan.")
+        form.addRow("Channel:", self._channel_combo)
+
+        # Nuclear channel — only for the cytoplasm model, which was trained on
+        # composites with the nuclei in blue.
+        self._nuclear_label = QLabel("Nuclear channel:")
+        self._nuclear_combo = QComboBox()
+        self._nuclear_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._nuclear_combo.setMinimumWidth(50)
+        self._nuclear_combo.setToolTip(
+            "Optional nuclear stain for the cytoplasm model, which was trained on "
+            "images with cytoplasm in red/green and nuclei in blue.")
+        form.addRow(self._nuclear_label, self._nuclear_combo)
+
+        self._model_combo = QComboBox()
+        self._model_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._model_combo.setMinimumWidth(50)
+        self._model_combo.setToolTip(
+            "nucleAIzer's pretrained Mask R-CNN models (CC BY 4.0), downloaded on first use.\n"
+            "General nucleus: fluorescent nuclei, or nuclei in brightfield tissue.\n"
+            "Tissue nucleus H&E / IHC: nuclei in H&E or IHC brightfield scans.\n"
+            "Fluorescent cytoplasm: whole cells from a cytoplasm stain (actin, tubulin),\n"
+            "with an optional nuclear channel.")
+        self._model_catalog = self._build_model_catalog()
+        form.addRow("Model:", self._model_combo)
+
+        self._pixel_size = QLineEdit("1.0")
+        self._pixel_size.setValidator(QDoubleValidator(0.001, 1000.0, 3))
+        self._pixel_size.setFixedWidth(60)
+        self._pixel_size.setToolTip(
+            "The resolution of the image in micrometres per pixel (μm/px). With the "
+            "diameter it sets how far the image is magnified for the network.")
+        form.addRow("Pixel Size (μm):", self._pixel_size)
+
+        self._diameter = QLineEdit(str(self.NUCLEUS_UM))
+        self._diameter.setValidator(QDoubleValidator(0.1, 10000.0, 2))
+        self._diameter.setFixedWidth(60)
+        self._diameter.setToolTip(
+            "Typical diameter of the objects, in micrometres: about 7 for nuclei, "
+            "30-50 for whole cells. The models were trained at one object size, so the "
+            "image is rescaled to bring objects of this diameter to that size.")
+        form.addRow("Diameter (μm):", self._diameter)
+
+        self._smoothing = QLineEdit("1.0")
+        self._smoothing.setValidator(QDoubleValidator(0.0, 20.0, 2))
+        self._smoothing.setFixedWidth(60)
+        self._smoothing.setToolTip(
+            "Gaussian smoothing (sigma, in pixels) applied to a channel before "
+            "segmenting. Noisy low-resolution channels such as IMC need about 1; "
+            "0 turns it off. The brightfield RGB scan is never smoothed.")
+        form.addRow("Smoothing σ (px):", self._smoothing)
+
+        self._confidence = QLineEdit("0.5")
+        self._confidence.setValidator(QDoubleValidator(0.5, 0.99, 2))
+        self._confidence.setFixedWidth(60)
+        self._confidence.setToolTip(
+            "Minimum detection score [0.5, 0.99]. Higher keeps fewer, surer objects. "
+            "Below 0.5 has no effect: an object is only detected when the network "
+            "scores it above background.")
+        form.addRow("Min. confidence:", self._confidence)
+
+        self._nms_thresh = QLineEdit("0.35")
+        self._nms_thresh.setValidator(QDoubleValidator(0.01, 1.0, 2))
+        self._nms_thresh.setFixedWidth(60)
+        self._nms_thresh.setToolTip(
+            "Non-maximum suppression threshold: how much two detected boxes may "
+            "overlap before the weaker is dropped. Higher keeps more touching objects.")
+        form.addRow("nms_thresh:", self._nms_thresh)
+
+        self._fill_holes = QCheckBox("Fill holes")
+        self._fill_holes.setToolTip("Fill internal holes in detected masks.")
+        form.addRow(self._fill_holes)
+
+        self._keep_largest = QCheckBox("Keep largest component")
+        self._keep_largest.setToolTip(
+            "If an object is split into pieces, keep only its largest connected component.")
+        form.addRow(self._keep_largest)
+
+        layout.addLayout(form)
+
+        self._run_btn = QPushButton("Run Mask R-CNN")
+        self._run_btn.clicked.connect(self._on_run)
+        layout.addWidget(self._run_btn)
+
+        self._rgb_input = None          # last input kind, to reset the smoothing default
+        self._kind = None               # last model kind, to reset the diameter default
+        self._channel_combo.currentIndexChanged.connect(self._on_channel_changed)
+        self._model_combo.currentIndexChanged.connect(self._on_model_changed)
+        self._refresh_channels()
+        self._on_channel_changed()
+        self._channel_model.modelReset.connect(self._refresh_channels)
+        self._channel_model.rowsInserted.connect(lambda: self._refresh_channels())
+        self._channel_model.rowsRemoved.connect(lambda: self._refresh_channels())
+
+    def _build_model_catalog(self):
+        """nucleAIzer's models, fetched on first use, plus any local ones."""
+        from opal_studio import model_store as ms
+        catalog = [(m.name, ms.ref(m.key)) for m in ms.for_method("maskrcnn")]
+        catalog += [(k.split("/", 1)[1], ms.ref(k)) for k in ms.local_models("maskrcnn")]
+        return _dedupe(catalog)
+
+    def _refresh_channels(self):
+        current = self._channel_combo.currentText()
+        nuclear = self._nuclear_combo.currentText()
+        self._channel_combo.blockSignals(True)
+        self._channel_combo.clear()
+        self._nuclear_combo.clear()
+        self._nuclear_combo.addItem("None", -1)
+        for i in range(self._channel_model.rowCount()):
+            ch = self._channel_model.channel(i)
+            if (not ch.is_mask and not ch.is_cell_mask
+                    and not ch.is_type_mask and not getattr(ch, "is_region", False)):
+                self._channel_combo.addItem(ch.name, i)
+                self._nuclear_combo.addItem(ch.name, i)
+        # A brightfield / H&E scan has no marker channels, so it is offered here
+        # as index -1 rather than as a row in the channel list.
+        if getattr(self._channel_model, "has_brightfield", False):
+            self._channel_combo.addItem(self.BRIGHTFIELD, -1)
+        idx = self._channel_combo.findText(current)
+        if idx >= 0:
+            self._channel_combo.setCurrentIndex(idx)
+        idx = self._nuclear_combo.findText(nuclear)
+        if idx >= 0:
+            self._nuclear_combo.setCurrentIndex(idx)
+        self._channel_combo.blockSignals(False)
+        self._on_channel_changed()
+
+    def _on_channel_changed(self, *_):
+        """Offer only the models that suit the input, and its smoothing default."""
+        rgb = self._channel_combo.currentData() == -1
+        current = self._model_combo.currentText()
+        self._model_combo.blockSignals(True)
+        self._model_combo.clear()
+        for text, data in self._model_catalog:
+            if text in (self.CHANNEL_MODELS if rgb else self.RGB_MODELS):
+                continue
+            self._model_combo.addItem(text, data)
+        idx = self._model_combo.findText(current)
+        if idx >= 0:
+            self._model_combo.setCurrentIndex(idx)
+        self._model_combo.blockSignals(False)
+        if rgb != self._rgb_input:
+            self._rgb_input = rgb
+            self._smoothing.setText("0" if rgb else "1.0")
+        self._on_model_changed()
+
+    def _on_model_changed(self, *_):
+        cytoplasm = self._model_combo.currentText() == self.CYTOPLASM
+        self._nuclear_label.setVisible(cytoplasm)
+        self._nuclear_combo.setVisible(cytoplasm)
+        # Changing between nuclei and whole cells resets the diameter to suit.
+        kind = "cell" if cytoplasm else "nucleus"
+        if kind != self._kind:
+            if self._kind is not None:
+                self._diameter.setText(str(self.CELL_UM if cytoplasm else self.NUCLEUS_UM))
+            self._kind = kind
+
+    def _on_run(self):
+        if self._channel_combo.currentIndex() < 0 or self._model_combo.currentIndex() < 0:
+            return
+        indices = [self._channel_combo.currentData()]
+        if (self._model_combo.currentText() == self.CYTOPLASM
+                and self._nuclear_combo.currentData() not in (None, -1)):
+            indices.append(self._nuclear_combo.currentData())
+        self.runRequested.emit({
+            "method": "maskrcnn",
+            "channel_indices": indices,
+            "model_name": self._model_combo.currentText(),
+            "model_path": self._model_combo.currentData(),
+            "pixel_size": float(self._pixel_size.text() or 1.0),
+            "diameter": float(self._diameter.text() or self.NUCLEUS_UM),
+            "smoothing": float(self._smoothing.text() or 0.0),
+            "confidence": float(self._confidence.text() or 0.5),
+            "nms_threshold": float(self._nms_thresh.text() or 0.35),
+            "fill_holes": self._fill_holes.isChecked(),
+            "keep_largest": self._keep_largest.isChecked(),
+        })
+
 class WatershedTab(QWidget):
     """Sub-widget for Watershed segmentation parameters."""
     runRequested = Signal(dict)
@@ -2813,6 +3025,10 @@ class OperationsPanel(QWidget):
         self._omnipose_tab = OmniposeTab(self._channel_model)
         self._omnipose_tab.runRequested.connect(self._on_run_segmentation)
         self._seg_tabs.addTab(self._omnipose_tab, self._spacer_icon, "Omnipose")
+
+        self._maskrcnn_tab = MaskRCNNTab(self._channel_model)
+        self._maskrcnn_tab.runRequested.connect(self._on_run_segmentation)
+        self._seg_tabs.addTab(self._maskrcnn_tab, self._spacer_icon, "Mask R-CNN")
         panel.addWidget(self._seg_tabs)
 
     def _setup_mask_processing_section(self):
@@ -2983,6 +3199,7 @@ class OperationsPanel(QWidget):
         self._instanseg_tab.setEnabled(False)
         self._watershed_tab.setEnabled(False)
         self._mesmer_tab.setEnabled(False)
+        self._maskrcnn_tab.setEnabled(False)
         self._progress_widget.setVisible(True); self._progress.setRange(0, 0)
         self._cancel_btn.setVisible(True)
         self.runSegmentationRequested.emit(params)
@@ -3046,6 +3263,7 @@ class OperationsPanel(QWidget):
         self._omnipose_tab.setEnabled(True)
         self._instanseg_tab.setEnabled(True)
         self._mesmer_tab.setEnabled(True)
+        self._maskrcnn_tab.setEnabled(True)
         self._watershed_tab.setEnabled(True)
         self._filter_size_tab.setEnabled(True)
         self._expansion_tab.setEnabled(True)
@@ -3068,7 +3286,7 @@ class OperationsPanel(QWidget):
     def get_pixel_size(self) -> float:
         """Return pixel size in μm/px from the active segmentation tab, defaulting to 1.0."""
         current = self._seg_tabs.currentWidget()
-        for tab in (current, self._instanseg_tab, self._mesmer_tab):
+        for tab in (current, self._instanseg_tab, self._mesmer_tab, self._maskrcnn_tab):
             if hasattr(tab, "_pixel_size"):
                 try:
                     return float(tab._pixel_size.text() or 1.0)

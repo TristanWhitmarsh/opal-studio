@@ -4,6 +4,8 @@
 # model_weights.h5, model_release/) and the downloaded model weights.
 include README.md LICENSE MODELS.md requirements.txt
 recursive-include opal_studio *.png *.ico
+# The vendored Matterport Mask R-CNN code's MIT licence.
+include opal_studio/maskrcnn/LICENSE
 
 # Model weights are downloaded on first use and never shipped (see MODELS.md).
 prune opal_studio/models
