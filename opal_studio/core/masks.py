@@ -119,3 +119,49 @@ def _simple_merge_masks(masks: list[np.ndarray]) -> np.ndarray:
         result[fg] = m[fg] + offset
         offset = int(result.max())
     return result
+
+
+def filter_size(labels: np.ndarray, min_size, max_size) -> np.ndarray:
+    """Keep the objects whose area (pixels) is within [min_size, max_size]."""
+    sizes = np.bincount(labels.ravel())
+    sizes[0] = 0 # Ignore background
+
+    mask_keep = (sizes >= min_size) & (sizes <= max_size)
+
+    valid_labels = np.where(mask_keep)[0]
+    mapper = np.zeros(len(sizes), dtype=np.int32)
+    mapper[valid_labels] = valid_labels
+    return mapper[labels]
+
+
+#: CellSampler strategies, as the GUI's Merge tab offers them, and the suffix
+#: each result's name takes.
+MERGE_STRATEGIES = {"simple": "Merged", "pop": "Sampled_Count", "j1": "Sampled_Jac",
+                    "cstd": "Sampled_Var"}
+
+
+def merge_masks(labels_list: list, merit: str = "pop", nsize: int = 40):
+    """Merge several masks into one; returns (labels, name).
+
+    "simple" lays the masks down in order, a later mask's cell evicting any
+    earlier cell it overlaps. "pop" (largest cell count), "j1" (highest
+    Jaccard) and "cstd" (minimum area variance) are CellSampler's strategies,
+    which pick, in neighbourhoods of nsize pixels, the mask that does best.
+    CellSampler numbers its cells in a random order, so the objects of two
+    runs are the same but their IDs are not.
+    """
+    if merit == "simple":
+        # Simple merge: lay each mask down top → bottom.  A new
+        # cell that overlaps a cell from an earlier mask evicts
+        # that earlier cell entirely and takes its place, so the
+        # lower masks in the list win any overlap.
+        return _simple_merge_masks(labels_list), "Merged"
+    from opal_studio.uber import UBM
+    carray = np.stack(labels_list)
+    joint_mask, method_mask = UBM(carray).form_um(merit=merit, nsize=nsize)
+    mask_result = joint_mask.astype(np.int32)
+
+    merit_suffixes = {"pop": "_Count", "j1": "_Jac", "cstd": "_Var"}
+    suffix = merit_suffixes.get(merit, f"_{merit}")
+    return mask_result, f"Sampled{suffix}"
+

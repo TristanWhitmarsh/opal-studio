@@ -2717,24 +2717,9 @@ class MainWindow(QMainWindow):
                 try:
                     import numpy as np
 
-                    merit = params.get("merit", "pop")
-                    if merit == "simple":
-                        # Simple merge: lay each mask down top → bottom.  A new
-                        # cell that overlaps a cell from an earlier mask evicts
-                        # that earlier cell entirely and takes its place, so the
-                        # lower masks in the list win any overlap.
-                        mask_result = _simple_merge_masks(labels_list)
-                        new_name = "Merged"
-                    else:
-                        from opal_studio.uber import UBM
-                        carray = np.stack(labels_list)
-                        nsize = params.get("nsize", 40)
-                        joint_mask, method_mask = UBM(carray).form_um(merit=merit, nsize=nsize)
-                        mask_result = joint_mask.astype(np.int32)
-
-                        merit_suffixes = {"pop": "_Count", "j1": "_Jac", "cstd": "_Var"}
-                        suffix = merit_suffixes.get(merit, f"_{merit}")
-                        new_name = f"Sampled{suffix}"
+                    from opal_studio.core.masks import merge_masks
+                    mask_result, new_name = merge_masks(
+                        labels_list, params.get("merit", "pop"), params.get("nsize", 40))
 
                     contour_data = self._get_contour_data(mask_result)
                     self.segmentationResultReady.emit(mask_result, new_name, False, None, contour_data, "", False, -1, None, True, None)
@@ -2777,19 +2762,9 @@ class MainWindow(QMainWindow):
                     mask_result = expanded.astype(np.int32)
                     new_name = f"{original_mask_ch.name}_Expand"
                 elif tool == "filter_size":
-                    min_size = params["min_size"]
-                    max_size = params["max_size"]
-                    
-                    sizes = np.bincount(labels.ravel())
-                    sizes[0] = 0 # Ignore background
-                    
-                    mask_keep = (sizes >= min_size) & (sizes <= max_size)
-                    
-                    valid_labels = np.where(mask_keep)[0]
-                    mapper = np.zeros(len(sizes), dtype=np.int32)
-                    mapper[valid_labels] = valid_labels
-                    mask_result = mapper[labels]
-                    
+                    from opal_studio.core.masks import filter_size
+                    mask_result = filter_size(labels, params["min_size"], params["max_size"])
+
                     new_name = f"{original_mask_ch.name}_Filter"
                 
                 contour_data = self._get_contour_data(mask_result)
