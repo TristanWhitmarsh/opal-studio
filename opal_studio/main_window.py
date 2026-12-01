@@ -3322,28 +3322,15 @@ class MainWindow(QMainWindow):
         def _run():
             try:
                 from opal_studio.image_loader import _get_yx
-                from opal_studio.clustering import (
-                    normalize_data, run_leiden, run_louvain, run_dbscan,
-                    run_kmeans, run_phenograph, run_flowsom, run_hierarchical,
-                )
-                from opal_studio.channel_model import generate_spaced_colors
+                from opal_studio.core.cluster import ClusteringInputError, cluster_cells
 
                 # Resolve label map: use aux labels if available, or re-label binary
                 working_labels = instance_labels(mask_ch).astype(np.int32)
-                cell_ids = np.unique(working_labels)
-                cell_ids = cell_ids[cell_ids > 0]
-                if len(cell_ids) == 0:
-                    self.segmentationError.emit("No cells found in the selected mask.")
-                    return
-
-                max_label = int(working_labels.max())
                 h, w = _get_yx(self._image.base_shape, self._image.axes, self._image.is_rgb)
 
-                # ── Compute per-cell mean intensity for every image channel ──
-                channel_names = []
-                means_columns = []
+                # The image channels to cluster on, in channel order
                 selected_channels = set(params.get("selected_channels") or [])
-
+                channels = []
                 for i in range(self._channel_model.rowCount()):
                     ch = self._channel_model.channel(i)
                     if ch.is_mask or ch.is_cell_mask or ch.is_type_mask or ch.is_region:
@@ -3351,231 +3338,41 @@ class MainWindow(QMainWindow):
                     if selected_channels and i not in selected_channels:
                         continue
 
-                    if ch.is_processed and ch.processed_data is not None:
-                        data = ch.processed_data.astype(np.float32)
-                    else:
-                        data = self._image.get_full_channel_data(ch.index, level=0).astype(np.float32)
+                    def _read(ch=ch):
+                        if ch.is_processed and ch.processed_data is not None:
+                            return ch.processed_data
+                        return self._image.get_full_channel_data(ch.index, level=0)
+                    channels.append((ch.name, _read))
 
-                    dh, dw = data.shape[:2]
-                    crop_h, crop_w = min(h, dh), min(w, dw)
-                    lab_crop = working_labels[:crop_h, :crop_w]
-                    dat_crop = data[:crop_h, :crop_w]
-
-                    means_list = ndi.mean(dat_crop, labels=lab_crop, index=cell_ids)
-                    if not isinstance(means_list, np.ndarray):
-                        means_list = np.array([means_list])
-                    means_list = np.nan_to_num(means_list)
-
-                    channel_names.append(ch.name)
-                    means_columns.append(means_list)
-
-                if len(means_columns) == 0:
-                    self.segmentationError.emit("No image channels found for clustering.")
-                    return
-
-                # Shape: (n_cells, n_channels)
-                cell_means = np.column_stack(means_columns).astype(np.float32)
-
-                # ── Normalize ────────────────────────────────────────────────
-                norm_method = params.get("normalization", "zscore")
-                cell_means_norm = normalize_data(
-                    cell_means,
-                    method=norm_method,
-                    cofactor=params.get("cofactor", 5),
-                    skewness_threshold=params.get("skewness_threshold", 1),
-                )
-
-                # ── PCA (always for DBSCAN, optional for others) ─────────────
-                method = params["method"]
-                use_pca = params.get("use_pca", False) or method == "dbscan"
-                pca_n_used: int | None = None
-                pca_auto = False
-                if use_pca:
-                    from sklearn.decomposition import PCA as _PCA
-                    from opal_studio.dimensionality_reduction import parallel_analysis_n_components
-                    override = params.get("pca_components")  # None = use PA
-                    if override is None:
-                        n_comp = parallel_analysis_n_components(cell_means_norm)
-                        pca_auto = True
-                    else:
-                        n_comp = override
-                    n_comp = min(n_comp, cell_means_norm.shape[1], cell_means_norm.shape[0] - 1)
-                    n_comp = max(1, n_comp)
-                    cell_means_clust = _PCA(n_components=n_comp, random_state=42).fit_transform(cell_means_norm)
-                    pca_n_used = n_comp
-                else:
-                    cell_means_clust = cell_means_norm
-
-                # ── Cluster ──────────────────────────────────────────────────
-                if method == "leiden":
-                    cluster_labels, n_clusters = run_leiden(
-                        cell_means_clust,
-                        resolution=params.get("resolution", 0.5),
-                    )
-                elif method == "louvain":
-                    cluster_labels, n_clusters = run_louvain(
-                        cell_means_clust,
-                        resolution=params.get("resolution", 0.5),
-                    )
-                elif method == "phenograph":
-                    cluster_labels, n_clusters = run_phenograph(
-                        cell_means_clust,
-                        k=params.get("k", 30),
-                    )
-                elif method == "flowsom":
-                    cluster_labels, n_clusters = run_flowsom(
-                        cell_means_clust,
-                        xdim=params.get("xdim", 10),
-                        ydim=params.get("ydim", 10),
-                        n_clusters=params.get("n_clusters", 10),
-                    )
-                elif method == "dbscan":
-                    cluster_labels, n_clusters = run_dbscan(
-                        cell_means_clust,
-                        eps=params.get("eps", None),
-                        min_samples=params.get("min_samples", 10),
-                    )
-                elif method == "kmeans":
-                    cluster_labels, n_clusters = run_kmeans(
-                        cell_means_clust,
-                        n_clusters=params.get("n_clusters", 5),
-                    )
-                elif method == "hierarchical":
-                    cluster_labels, n_clusters = run_hierarchical(
-                        cell_means_clust,
-                        n_clusters=params.get("n_clusters", 5),
-                        linkage=params.get("linkage", "ward"),
-                        metric=params.get("metric", "euclidean"),
-                    )
-                else:
-                    self.segmentationError.emit(f"Unknown clustering method: {method}")
-                    return
-
-                # ── Build a type mask per cluster and emit ────────────────────
-                unique_clusters = np.unique(cluster_labels)
-                # For DBSCAN, -1 means noise
-                real_clusters = unique_clusters[unique_clusters >= 0]
-                colors = generate_spaced_colors(len(real_clusters) + 5)
-
-                # Build a cell_id -> cluster_label lookup
-                # cell_ids[j] has cluster cluster_labels[j]
-                id_to_cluster = np.full(max_label + 1, -1, dtype=np.int32)
-                for j, cid in enumerate(cell_ids):
-                    id_to_cluster[cid] = cluster_labels[j]
-
-                for ci, cluster_id in enumerate(real_clusters):
-                    # Binary mask: pixels belonging to cells in this cluster
-                    member_ids = cell_ids[cluster_labels == cluster_id]
-                    member_set = np.zeros(max_label + 1, dtype=bool)
-                    member_set[member_ids] = True
-                    type_data = member_set[working_labels].astype(np.uint8)
-
-                    cluster_name = f"Cluster {cluster_id}"
-                    color_rgb = colors[ci % len(colors)]
-                    row_color = QColor(*color_rgb)
-
+                def _on_type(cluster_name, type_data, color_rgb):
                     self.segmentationResultReady.emit(
-                        type_data, cluster_name, False, row_color, None, "", True, -1, None, False, None
+                        type_data, cluster_name, False, QColor(*color_rgb), None, "", True, -1, None, False, None
                     )
-                    self.operationProgress.emit(ci + 1, len(real_clusters))
 
-                # Handle DBSCAN noise as a separate "Noise" type
-                noise_ids = cell_ids[cluster_labels == -1] if -1 in cluster_labels else np.array([])
-                if len(noise_ids) > 0:
-                    noise_set = np.zeros(max_label + 1, dtype=bool)
-                    noise_set[noise_ids] = True
-                    noise_data = noise_set[working_labels].astype(np.uint8)
+                def _on_noise(noise_data):
                     self.segmentationResultReady.emit(
                         noise_data, "Noise", False, QColor(128, 128, 128), None, "", True, -1, None, False, None
                     )
 
-                # Store for cluster-based cell identification
-                self._cluster_cell_ids     = cell_ids
-                self._cluster_labels_arr   = cluster_labels
-                self._cluster_working_labels = working_labels
+                def _on_state(cell_ids, cluster_labels, working):
+                    # Store for cluster-based cell identification
+                    self._cluster_cell_ids     = cell_ids
+                    self._cluster_labels_arr   = cluster_labels
+                    self._cluster_working_labels = working
 
-                # ── Emit heatmap data ─────────────────────────────────────
-                # Compute per-cluster mean of the ORIGINAL (pre-norm) data
-                heatmap = np.zeros((len(real_clusters), len(channel_names)), dtype=np.float32)
-                for ci, cluster_id in enumerate(real_clusters):
-                    member_mask = cluster_labels == cluster_id
-                    if np.any(member_mask):
-                        heatmap[ci] = cell_means[member_mask].mean(axis=0)
+                try:
+                    result = cluster_cells(
+                        working_labels, channels, params, image_hw=(h, w), embed=True,
+                        on_type=_on_type, on_noise=_on_noise, on_state=_on_state,
+                        on_heatmap=self.clusteringHeatmapReady.emit,
+                        on_embedding=self.clusteringDimReductionReady.emit,
+                        on_metrics=self.clusteringMetricsReady.emit,
+                        progress=self.operationProgress.emit)
+                except ClusteringInputError as e:
+                    self.segmentationError.emit(str(e))
+                    return
 
-                self.clusteringHeatmapReady.emit(
-                    list(real_clusters), channel_names, heatmap
-                )
-
-                # ── Dimensionality reduction (t-SNE & UMAP) ──────────────────
-                cluster_colors_map = {
-                    int(cluster_id): colors[ci % len(colors)]
-                    for ci, cluster_id in enumerate(real_clusters)
-                }
-                # Noise cluster (-1) gets grey
-                if -1 in cluster_labels:
-                    cluster_colors_map[-1] = (128, 128, 128)
-
-                from opal_studio.dimensionality_reduction import run_tsne, run_umap
-                tsne_coords = run_tsne(cell_means_clust)
-                umap_coords = run_umap(cell_means_clust)
-
-                self.clusteringDimReductionReady.emit(
-                    tsne_coords, umap_coords, cluster_labels, cluster_colors_map
-                )
-
-                # ── Clustering quality metrics ────────────────────────────────
-                from sklearn.metrics import (
-                    silhouette_score, davies_bouldin_score, calinski_harabasz_score
-                )
-                valid_mask = cluster_labels >= 0
-                X_valid = cell_means_clust[valid_mask]
-                y_valid = cluster_labels[valid_mask]
-                n_unique = len(np.unique(y_valid))
-
-                lines = []
-                lines.append(f"Cells: {len(cell_ids):,}  |  Clusters: {len(real_clusters)}")
-                if pca_n_used is not None:
-                    pa_note = "Horn's PA, correlation shuffle" if pca_auto else "manual override"
-                    lines.append(f"PCA: {pca_n_used}/{cell_means_norm.shape[1]} components ({pa_note})")
-                if -1 in cluster_labels:
-                    n_noise = int((cluster_labels == -1).sum())
-                    lines.append(f"Noise (DBSCAN): {n_noise:,} cells ({100*n_noise/len(cell_ids):.1f}%)")
-                lines.append("")
-                lines.append("Quality Metrics")
-                lines.append("-" * 32)
-
-                if n_unique >= 2:
-                    # Subsample silhouette for large datasets to stay responsive
-                    MAX_SIL = 10_000
-                    if len(X_valid) > MAX_SIL:
-                        rng = np.random.default_rng(42)
-                        idx = rng.choice(len(X_valid), MAX_SIL, replace=False)
-                        sil = silhouette_score(X_valid[idx], y_valid[idx])
-                        lines.append(f"Silhouette Score:          {sil:+.3f}  (subsample {MAX_SIL:,})")
-                    else:
-                        sil = silhouette_score(X_valid, y_valid)
-                        lines.append(f"Silhouette Score:          {sil:+.3f}")
-                    lines.append(f"  ↑ higher is better  (−1 to 1)")
-                    db = davies_bouldin_score(X_valid, y_valid)
-                    lines.append(f"Davies-Bouldin Index:      {db:.3f}")
-                    lines.append(f"  ↓ lower is better")
-                    ch = calinski_harabasz_score(X_valid, y_valid)
-                    lines.append(f"Calinski-Harabasz Index: {ch:,.1f}")
-                    lines.append(f"  ↑ higher is better")
-                else:
-                    lines.append("(need ≥ 2 clusters for quality metrics)")
-
-                lines.append("")
-                lines.append("Cluster Sizes")
-                lines.append("-" * 32)
-                n_total = len(cell_ids)
-                for cluster_id in real_clusters:
-                    n = int((cluster_labels == cluster_id).sum())
-                    lines.append(f"  Cluster {cluster_id}: {n:>6,} cells  ({100*n/n_total:.1f}%)")
-
-                self.clusteringMetricsReady.emit("\n".join(lines))
-
-                self.operationFinished.emit(len(real_clusters))
+                self.operationFinished.emit(len(result["heatmap_ids"]))
 
             except Exception as e:
                 import traceback; traceback.print_exc()

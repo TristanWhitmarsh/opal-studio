@@ -125,6 +125,12 @@ def register(server, app: App) -> None:
             old, layer.name = layer.name, new
             if layer.kind == "positivity":
                 layer.source_marker = new
+            if layer.kind == "type" and ds.clustering is not None:
+                # A cluster's mask: its name is the cluster's (the GUI's heatmap).
+                cl = ds.clustering
+                for cid in cl.heatmap_cluster_ids or [int(c) for c in set(cl.labels) if c >= 0]:
+                    if cl.names.get(int(cid), f"Cluster {cid}") == old:
+                        cl.names[int(cid)] = new
             done.append(f"renamed {old} to {new}")
         for ref in delete or []:
             layer = app.store.layer(ds, ref)
