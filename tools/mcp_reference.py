@@ -67,7 +67,8 @@ def render() -> str:
 def main() -> int:
     text = render()
     if "--check" in sys.argv:
-        current = OUT.read_text(encoding="utf-8") if OUT.exists() else ""
+        # Git may check the file out with CRLF line endings.
+        current = OUT.read_text(encoding="utf-8").replace("\r\n", "\n") if OUT.exists() else ""
         if current != text:
             print("MCP_TOOLS.md is out of date: run python tools/mcp_reference.py", file=sys.stderr)
             return 1
