@@ -69,7 +69,13 @@ articles/
 *.pdf
 
 # Project specific
-tests/
+# Tests are tracked; data they need and anything they write are not. (Test
+# images are generated into temp folders; images/ and *.tif are ignored above.)
+tests/data/
+tests/output/
+tests/**/*.zarr/
+# Per-machine MCP registration (absolute paths); register at user scope instead
+.mcp.json
 phenotyping/
 requirements2.txt
 scratch/

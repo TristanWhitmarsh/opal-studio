@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from opal_studio.cell_area import PolygonArea, cells_in_area, label_centroids
+from opal_studio.core.segment import normalize_channel, watershed as segment_watershed
 from opal_studio.channel_model import Channel, ChannelListModel
 from opal_studio.image_loader import (
     ImageData, open_image, open_spatialdata_collection,
@@ -149,134 +150,18 @@ def project_io_unique(existing: dict, name: str) -> str:
     return f"{name}_{i}"
 
 
-def expand_labels_watershed(labels, expansion_pixels=6):
-    """
-    Expand labeled regions using watershed, ensuring touching cells are separated.
-    """
-    # 1. Create the expansion mask
-    mask = labels > 0
-    distances = distance_transform_edt(~mask)
-    expansion_mask = distances <= expansion_pixels
-
-    # 2. Define the Topography
-    elevation = distances
-
-    # 3. Create Markers
-    boundaries = find_boundaries(labels, mode='inner')
-    markers = labels.copy()
-    markers[boundaries] = 0
-    
-    # 3b. Safety: Resurrection for tiny cells
-    unique_labels = np.unique(labels)
-    unique_markers = np.unique(markers)
-    if len(unique_labels) != len(unique_markers):
-        lost_cells = np.setdiff1d(unique_labels, unique_markers)
-        lost_cells = lost_cells[lost_cells != 0]
-        
-        if len(lost_cells) > 0:
-            for cell_id in lost_cells:
-                coords = np.argwhere(labels == cell_id)
-                if len(coords) > 0:
-                    center = coords.mean(axis=0).astype(int)
-                    markers[center[0], center[1]] = cell_id
-
-    # 4. Apply watershed with explicit types for Cython compatibility
-    from skimage.segmentation import watershed
-    expanded_labels = watershed(
-        elevation.astype(np.float32),
-        markers=markers.astype(np.int32),
-        mask=expansion_mask,
-        watershed_line=True
-    )
-    
-    return expanded_labels
-
-
-def expand_labels_labelmap(labels, expansion_pixels=6):
-    """
-    Expand labeled regions by simple dilation, preserving each cell's integer label value.
-    Touching cells overwrite each other based on proximity (Voronoi-style via distance transform),
-    with no watershed separation lines.
-    """
-    from skimage.segmentation import expand_labels
-    return expand_labels(labels, distance=expansion_pixels)
-
-
-def instance_labels(mask_ch):
-    """The label map of a mask channel: one integer ID per cell.
-
-    An expanded mask keeps its IDs in processed_data, and a label map is its own
-    answer. Any other binary mask is separated into cells. That has to be
-    4-connected: the watershed line of expand_labels_watershed only separates cells
-    left/right and up/down, so neighbours can still meet at a corner, and counting
-    corners as connected merges them, until a whole image can become one cell. Each
-    expanded cell is itself 4-connected, so this does not split cells either.
-    """
-    if mask_ch.processed_data is not None:
-        return mask_ch.processed_data
-    labels = mask_ch.mask_data
-    foreground = labels > 0
-    if foreground.any() and labels.max() == labels[foreground].min():
-        from scipy import ndimage
-        return ndimage.label(foreground)[0].astype(np.int32)
-    return labels
-
-
-def _simple_merge_masks(masks: list[np.ndarray]) -> np.ndarray:
-    """Overlay label masks in list order (top → bottom), later masks winning.
-
-    Each mask is laid onto the running result in order.  Wherever a cell in the
-    current mask overlaps one or more cells already placed by an earlier mask,
-    those earlier cells are removed **in full** (not just the overlapping
-    pixels) and the current cell takes their place.  Labels are offset per mask
-    so every surviving cell keeps a unique id.
-
-    Parameters
-    ----------
-    masks:
-        2-D integer label arrays (0 = background), all the same shape, ordered
-        top-to-bottom as shown in the Merge tab's list.
-
-    Returns
-    -------
-    np.ndarray
-        int32 label array with the merged cells.
-    """
-    result = np.zeros_like(np.asarray(masks[0]), dtype=np.int32)
-    offset = 0
-    for m in masks:
-        m = np.asarray(m, dtype=np.int32)
-        fg = m > 0
-        if not fg.any():
-            continue
-        # Earlier cells that this mask's foreground touches — evict them whole.
-        overlapped = np.unique(result[fg])
-        overlapped = overlapped[overlapped > 0]
-        if overlapped.size:
-            result[np.isin(result, overlapped)] = 0
-        # Place this mask's cells, offsetting ids to stay globally unique.
-        result[fg] = m[fg] + offset
-        offset = int(result.max())
-    return result
+# Kept importable from here: the GUI and tests import them from this module.
+from opal_studio.core.masks import (  # noqa: E402,F401
+    _simple_merge_masks, expand_labels_labelmap, expand_labels_watershed, instance_labels,
+)
 
 
 _IMAGE_SUFFIXES = {".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp"}
 _IMAGE_FILTER = "*.ome.tif *.ome.tiff *.tif *.tiff *.png *.jpg *.jpeg *.bmp"
 
 
-def _zarr_folder_kind(path: Path) -> str | None:
-    """'project' for an Opal Studio project, 'spatialdata' for another
-    SpatialData folder, None for anything else."""
-    import json
-    try:
-        meta = json.loads((path / "zarr.json").read_text())
-        if "opal_studio" in meta.get("attributes", {}):
-            return "project"
-    except Exception:
-        pass
-    if (path / "images").is_dir():
-        return "spatialdata"
-    return None
+# Kept importable from here.
+from opal_studio.core.source import _zarr_folder_kind  # noqa: E402,F401
 
 
 class MainWindow(QMainWindow):
@@ -2754,14 +2639,8 @@ class MainWindow(QMainWindow):
                             raise ValueError("The region bounding box is outside the image.")
                         raw = raw[r_top:r_bottom, r_left:r_right]
 
-                    # Normalize for deep learning models to prevent NMS hangs or junk results
-                    # Subsample for percentile calculation if image is large
-                    if raw.size > 1000000:
-                        subsample = raw[::int(np.sqrt(raw.size/1000000)), ::int(np.sqrt(raw.size/1000000))]
-                        p = np.percentile(subsample, (1, 99.8))
-                    else:
-                        p = np.percentile(raw, (1, 99.8))
-                    data = np.clip((raw - p[0]) / (p[1] - p[0] + 1e-6), 0, 1)
+                    # Normalised to 0..1 for every method (shared with the MCP server).
+                    data = normalize_channel(raw)
                     input_channels_data.append(data)
                     x = data if x is None else x + data
                 
@@ -2872,46 +2751,14 @@ class MainWindow(QMainWindow):
                     self.segmentationResultReady.emit(final_labels, out_name, out_is_cell, None, contour_data, "", False, target_idx, None, True, None)
 
                 if method == "watershed":
-                    from opal_studio.watershed import _voronoi_otsu_labeling, _gauss_otsu_labeling
-
-                    labeller = params.get("labeller", "voronoi")
-                    spot_sigma = params.get("spot_sigma", 2)
-                    outline_sigma = params.get("outline_sigma", 2)
-                    threshold = params.get("threshold", 1)
-                    min_mean_intensity = params.get("min_mean_intensity", 0)
-
-                    # Pre-process: Gaussian blur + Laplacian edge enhancement
-                    nuclei_gauss = ndi.gaussian_filter(x, sigma=1.5)
-                    nuclei_gauss = ndi.convolve(
-                        nuclei_gauss, np.asarray([[0, -1, 0], [-1, 4, -1], [0, -1, 0]])
+                    labels = segment_watershed(
+                        x,
+                        labeller=params.get("labeller", "voronoi"),
+                        spot_sigma=params.get("spot_sigma", 2),
+                        outline_sigma=params.get("outline_sigma", 2),
+                        threshold=params.get("threshold", 1),
+                        min_mean_intensity=params.get("min_mean_intensity", 0),
                     )
-
-                    if labeller == "voronoi":
-                        labels = _voronoi_otsu_labeling(
-                            nuclei_gauss,
-                            spot_sigma=spot_sigma,
-                            outline_sigma=outline_sigma,
-                            threshold=threshold,
-                        )
-                    elif labeller == "gauss":
-                        labels = _gauss_otsu_labeling(
-                            nuclei_gauss,
-                            outline_sigma=outline_sigma,
-                            threshold=threshold,
-                        )
-
-                    if min_mean_intensity > x.min():
-                        cell_ids = np.unique(labels)
-                        cell_ids = cell_ids[cell_ids > 0]
-                        if len(cell_ids) > 0:
-                            means = ndi.mean(x, labels=labels, index=cell_ids)
-                            if not isinstance(means, (list, np.ndarray)):
-                                means = [means]
-                            mapping = np.zeros(int(labels.max()) + 1, dtype=labels.dtype)
-                            for cid, mean_val in zip(cell_ids, means):
-                                if mean_val >= min_mean_intensity:
-                                    mapping[cid] = cid
-                            labels = mapping[labels]
                     
                     process_and_emit(labels, override_name, False)
                 else:

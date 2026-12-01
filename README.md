@@ -467,6 +467,41 @@ Treat this as a starting point rather than a rule.
 - Keep one clean cell label mask for downstream positivity, phenotyping, and clustering.
 - Save masks/cells before closing if you want to reuse generated label maps in another session.
 
+## MCP Server (Preview)
+
+Opal Studio's analysis can also run without the GUI, as tools for Claude and other
+[MCP](https://modelcontextprotocol.io) clients. It needs Python 3.10 and the `mcp` extra:
+
+```bash
+pip install -e ".[mcp]"        # in a Python 3.10 environment
+opal-studio-mcp                # speaks MCP over stdio
+```
+
+To use it from Claude Code, register the command, either with
+`claude mcp add opal-studio -- /path/to/env/bin/opal-studio-mcp` or with a `.mcp.json` in
+the project folder:
+
+```json
+{"mcpServers": {"opal-studio": {"type": "stdio", "command": "C:\\path\\to\\env\\Scripts\\opal-studio-mcp.exe"}}}
+```
+
+Images, masks and results stay on the server under short IDs (datasets `D1`, layers
+`L1`); tools return short text summaries. Available so far:
+
+| Tool | What it does |
+| --- | --- |
+| `open_data` | Open an image file or SpatialData folder (lazily: nothing but metadata is read). |
+| `crop` | A new dataset from a rectangle (px or µm); reads only that region, when needed. |
+| `segment` | Segment channels (watershed so far); the description lists each method's parameters and defaults. |
+| `mask_op` | Expand a mask (watershed or label-map mode). |
+| `summarize` | Object counts and sizes per mask; intensity statistics per channel. |
+| `list_layers`, `close_dataset` | List a dataset's layers; close datasets. |
+| `job` | Status, result or cancellation of long operations, which run as background jobs. |
+
+The server and the GUI run the same code (`opal_studio/core/`), so they give the same
+results. While serving, the process's stdout carries protocol messages only: anything
+else written there — by libraries, C code or worker processes — goes to stderr.
+
 ## License
 
 Opal Studio is licensed under the **MIT License with the Commons Clause**.

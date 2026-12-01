@@ -97,8 +97,15 @@ dependencies = [
     "setuptools>=68.0,<70.0.0",
 ]
 
+[project.optional-dependencies]
+# MCP server (opal-studio-mcp): Opal Studio's analysis as tools for Claude and
+# other MCP clients, without the GUI. The MCP SDK needs Python >= 3.10, so this
+# extra only installs there: pip install -e ".[mcp]"
+mcp = ["mcp[cli]>=2.3,<3; python_version >= '3.10'"]
+
 [project.scripts]
 opal-studio = "opal_studio.__main__:main"
+opal-studio-mcp = "opal_studio.mcp_server.__main__:main"
 
 [project.urls]
 Homepage = "https://github.com/TristanWhitmarsh/opal-studio"
