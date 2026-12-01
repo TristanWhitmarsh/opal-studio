@@ -4,6 +4,6 @@ from __future__ import annotations
 
 
 def register_all(server, app) -> None:
-    from opal_studio.mcp_server.tools import data, jobs, masks, segment, summary
-    for module in (data, segment, masks, summary, jobs):
+    from opal_studio.mcp_server.tools import data, jobs, masks, positivity, segment, summary
+    for module in (data, segment, masks, positivity, summary, jobs):
         module.register(server, app)

@@ -2859,7 +2859,7 @@ class MainWindow(QMainWindow):
                 from queue import Empty
 
                 from opal_studio.image_loader import _get_yx
-                from opal_studio.segmentation_engine import run_positivity_task
+                from opal_studio.core.positivity import run_ai_positivity
                 from opal_studio import model_store
 
                 params["model_path"] = model_store.resolve(
@@ -2896,78 +2896,10 @@ class MainWindow(QMainWindow):
                 print(f"[AI] {S} active channels, {n_inactive} inactive")
                 h, w = _get_yx(self._image.base_shape, self._image.axes, self._image.is_rgb)
 
-                # Only the cells in the chosen area are classified. The worker
-                # gets the box around them plus a margin wider than the model's
-                # crop, so every cell sees the same surroundings as in a
-                # full-image run; cells outside the area stay unclassified.
-                area_ids, box = cells_in_area(labels, area["mode"],
-                                              area["viewport"], area["polygons"])
-                if box is None:
-                    raise ValueError(f"No cells of {original_mask_ch.name} are in "
-                                     f"{self._AREA_NAMES.get(area['mode'], 'the area')}.")
-                margin = 128
-                lh, lw = min(h, labels.shape[0]), min(w, labels.shape[1])
-                y0, y1 = max(0, box[0] - margin), min(lh, box[1] + margin)
-                x0, x1 = max(0, box[2] - margin), min(lw, box[3] + margin)
-                if area["mode"] != "full":
-                    params["cell_ids"] = area_ids.astype(np.int32)
-                print(f"[AI] {len(area_ids)} cells in {self._AREA_NAMES.get(area['mode'])}, "
-                      f"box y[{y0}:{y1}] x[{x0}:{x1}]")
-                h, w = y1 - y0, x1 - x0
-
-                # The marker stack and label map go to the worker through shared
-                # memory: pickling them through the spawn pipe fails on Windows
-                # for large images (50 channels of a whole slide is tens of GB).
-                # Markers keep the image's own integer type when it has one (the
-                # worker casts each crop to float32, so the values are unchanged)
-                # instead of doubling the stack to float32 up front.
-                from multiprocessing import shared_memory
-                img_dtype = np.dtype(self._image.dtype)
-                marker_dtype = (img_dtype if img_dtype.kind in "ui" and img_dtype.itemsize <= 2
-                                and not any(ch.is_processed for ch in target_channels)
-                                else np.dtype(np.float32))
-
-                def _shared_array(shape, dtype):
-                    dtype = np.dtype(dtype)
-                    # math.prod, not np.prod: numpy's default int is 32-bit on
-                    # Windows and overflows for a whole-slide stack.
-                    nbytes = max(1, math.prod(int(s) for s in shape) * dtype.itemsize)
-                    shm = shared_memory.SharedMemory(create=True, size=nbytes)
-                    shm_blocks.append(shm)
-                    arr = np.ndarray(shape, dtype=dtype, buffer=shm.buf)
-                    ref = {"name": shm.name, "shape": list(shape), "dtype": dtype.str}
-                    return arr, ref
-
-                markers, markers_ref = _shared_array((h, w, S), marker_dtype)
-                markers[...] = 0
-                for z, ch in enumerate(target_channels):
-                    if ch.is_processed:
-                        data = ch.processed_data
-                    else:
-                        data = self._image.get_full_channel_data(ch.index, level=0)
-                        if not np.can_cast(data.dtype, marker_dtype, casting="safe"):
-                            raise ValueError(
-                                f"Channel {ch.name} is {data.dtype}, expected {marker_dtype}")
-                    part = data[y0:y1, x0:x1]
-                    markers[:part.shape[0], :part.shape[1], z] = part
-                    data = part = None
-
-                shared_labels, labels_ref = _shared_array((h, w), np.int32)
-                shared_labels[...] = labels[y0:y1, x0:x1]
-                markers = shared_labels = None   # the worker reads its own views
-
-                # Run in worker process
-                ctx = multiprocessing.get_context("spawn")
-                queue = multiprocessing.Queue()
-
-                proc = ctx.Process(target=run_positivity_task,
-                                   args=(queue, params, {"labels": labels_ref, "markers": markers_ref}))
-                proc.start()
-
                 # Outlines are built only when shown (_ensure_contours); reuse
                 # them if this mask already has some.
                 contour_data = self._cached_contours(labels)
-                max_id = int(np.max(labels))
+                state = {"area_ids": None, "done": 0}
 
                 def _deliver(ch, pos_lut):
                     self.segmentationResultReady.emit(
@@ -2980,66 +2912,33 @@ class MainWindow(QMainWindow):
                 # active channels.
                 def _deliver_inactive(channels):
                     for ch in channels:
-                        pos_lut = np.zeros(max_id + 1, dtype=np.int16)
-                        pos_lut[area_ids] = 1
+                        pos_lut = np.zeros(state["max_id"] + 1, dtype=np.int16)
+                        pos_lut[state["area_ids"]] = 1
                         _deliver(ch, pos_lut)
 
-                self.operationProgress.emit(0, 10000)
+                def _on_result(z_idx, pos_lut, positive):
+                    ch = target_channels[z_idx]
+                    _deliver_inactive(inactive_before[z_idx])
+                    _deliver(ch, pos_lut)
+                    state["done"] += 1
+                    print(f"[AI] channel {state['done']}/{S} {ch.name}: "
+                          f"{positive:.1%} positive", flush=True)
 
-                # Batch progress updates the bar; channel messages deliver results.
-                # Scale large cell counts to fit Qt's signed 32-bit progress values.
-                done = 0
-                missing = 0
-                try:
-                    while True:
-                        try:
-                            msg = queue.get(timeout=1.0)
-                        except Empty:
-                            if proc.is_alive():
-                                continue
-                            # A dead worker can still have a message in flight,
-                            # so only give up once nothing more arrives.
-                            missing += 1
-                            if missing >= 3:
-                                raise Exception(
-                                    f"Worker process died after {done}/{S} channels "
-                                    f"(exit code {proc.exitcode}).")
-                            continue
+                def _channel_reader(ch):
+                    if ch.is_processed:
+                        return lambda: ch.processed_data
+                    return lambda: self._image.get_full_channel_data(ch.index, level=0)
 
-                        missing = 0
-                        kind = msg.get("type")
-                        if kind == "error":
-                            raise Exception(f"Worker Error: {msg.get('error')}\n{msg.get('traceback')}")
-                        if kind == "done":
-                            break
-                        if kind == "progress":
-                            total = max(1, int(msg["total"]))
-                            value = min(10000, max(0, int(msg["completed"]) * 10000 // total))
-                            self.operationProgress.emit(value, 10000)
-                            continue
+                def _on_area(area_ids, max_id):
+                    state["area_ids"], state["max_id"] = area_ids, max_id
+                    print(f"[AI] {len(area_ids)} cells in {self._AREA_NAMES.get(area['mode'])}")
 
-                        z_idx = msg["z"]
-                        ch = target_channels[z_idx]
-
-                        # The worker returns the call per label ID (0 = background,
-                        # 1 = negative, 2 = positive), sized to the largest ID.
-                        pos_lut = np.zeros(max_id + 1, dtype=np.int16)
-                        lut = msg["lut"]
-                        n = min(len(lut), len(pos_lut))
-                        pos_lut[:n] = lut[:n]
-
-                        _deliver_inactive(inactive_before[z_idx])
-                        _deliver(ch, pos_lut)
-
-                        done += 1
-                        print(f"[AI] channel {done}/{S} {ch.name}: "
-                              f"{msg['positive']:.1%} positive", flush=True)
-                finally:
-                    # A worker abandoned on error must not keep the GPU.
-                    proc.join(timeout=10)
-                    if proc.is_alive():
-                        proc.terminate()
-                        proc.join(timeout=5)
+                area_ids, _max_id = run_ai_positivity(
+                    labels, [(_channel_reader(ch), ch.is_processed) for ch in target_channels],
+                    params, image_hw=(h, w), image_dtype=self._image.dtype,
+                    area_mode=area["mode"], viewport=area["viewport"], polygons=area["polygons"],
+                    mask_name=original_mask_ch.name, on_result=_on_result,
+                    on_progress=self.operationProgress.emit, on_area=_on_area)
 
                 _deliver_inactive(inactive_before[S])
 
@@ -3086,44 +2985,11 @@ class MainWindow(QMainWindow):
         def _run():
             try:
                 from opal_studio.image_loader import _get_yx
-                from concurrent.futures import ThreadPoolExecutor
-                from skimage.filters import (
-                    threshold_otsu, threshold_triangle, threshold_li,
-                    threshold_yen, threshold_isodata,
-                )
-
-                THRESH_METHODS = {
-                    "otsu":     threshold_otsu,
-                    "triangle": threshold_triangle,
-                    "li":       threshold_li,
-                    "yen":      threshold_yen,
-                    "isodata":  threshold_isodata,
-                }
-                thresh_fn = THRESH_METHODS.get(method, threshold_otsu)
+                from opal_studio.core.positivity import NoCellsInArea, measure_means
 
                 # Handle binary masks (e.g. from Expansion) by using aux labels or re-labeling
                 working_labels = instance_labels(mask_ch)
-
-                max_label = int(working_labels.max())
                 h, w = _get_yx(self._image.base_shape, self._image.axes, self._image.is_rgb)
-
-                # Only the cells in the chosen area are measured, classified and
-                # used to find the automatic threshold; the means are reduced
-                # over the box holding all their pixels.
-                lh, lw = working_labels.shape[:2]
-                crop_h, crop_w = min(h, lh), min(w, lw)
-                cell_ids, box = cells_in_area(working_labels[:crop_h, :crop_w], area["mode"],
-                                              area["viewport"], area["polygons"])
-                if box is None:
-                    self.segmentationError.emit(
-                        f"No cells of {mask_ch.name} are in "
-                        f"{self._AREA_NAMES.get(area['mode'], 'the area')}.")
-                    return
-                y0, y1, x0, x1 = box
-                in_area = np.zeros(max_label + 1, dtype=bool)
-                in_area[cell_ids] = True
-                print(f"[Thresholds] {len(cell_ids)} cells in "
-                      f"{self._AREA_NAMES.get(area['mode'])}, box y[{y0}:{y1}] x[{x0}:{x1}]")
 
                 # Collect the image channels to process: the ticked ones. Of the
                 # others, the original channels are all negative, while added
@@ -3135,96 +3001,21 @@ class MainWindow(QMainWindow):
                             and not self._channel_model.channel(i).is_processed]
                 channels_snapshot = {i: self._channel_model.channel(i) for i in channel_indices}
 
-                # ── Precompute label geometry ONCE. The foreground (cell) pixels
-                #    and per-cell pixel counts depend only on the label map, so they
-                #    are computed a single time and reused for every channel. The
-                #    image is split into contiguous strips; for each strip we keep
-                #    the foreground mask and the matching label ids, so the per-cell
-                #    sum reduction for every channel runs fully in parallel across
-                #    cores (np.bincount releases the GIL and each strip writes its
-                #    own partial histogram — no contention, no single-threaded gather,
-                #    and the foreground mask is never recomputed per channel). ───────
-                flat_lbl = np.ascontiguousarray(working_labels[y0:y1, x0:x1]).ravel()
-                N = flat_lbl.size
-
-                n_threads = max(1, (os.cpu_count() or 4))
-                edges = np.linspace(0, N, n_threads + 1).astype(np.int64)
-                seg_bounds = [(int(edges[k]), int(edges[k + 1]))
-                              for k in range(n_threads) if edges[k + 1] > edges[k]]
-                seg_mask = [flat_lbl[a:b] > 0 for (a, b) in seg_bounds]          # cell pixels
-                seg_lbl = [flat_lbl[a:b][m] for (a, b), m in zip(seg_bounds, seg_mask)]
-
-                counts = np.zeros(max_label + 1, dtype=np.int64)
-                for sl in seg_lbl:
-                    counts += np.bincount(sl, minlength=max_label + 1)
-                safe_counts = np.where(counts > 0, counts, 1).astype(np.float64)
-                zero_count = counts == 0
-
-                def _cell_means(flat_dat, pool):
-                    """Per-cell mean LUT for one channel, reduced in parallel by strip."""
-                    def _sum_strip(k):
-                        a, b = seg_bounds[k]
-                        vals = flat_dat[a:b][seg_mask[k]].astype(np.float64)
-                        return np.bincount(seg_lbl[k], weights=vals, minlength=max_label + 1)
-                    if len(seg_bounds) <= 1:
-                        sums = _sum_strip(0)
-                    else:
-                        sums = np.sum(list(pool.map(_sum_strip, range(len(seg_bounds)))), axis=0)
-                    means_lut = (sums / safe_counts).astype(np.float32)
-                    means_lut[zero_count] = 0.0
-                    return means_lut
-
                 def _read_channel(ch):
                     if ch.is_processed and ch.processed_data is not None:
                         return ch.processed_data
                     return self._image.get_full_channel_data(ch.index, level=0)
 
-                cell_means: dict[int, np.ndarray] = {}
-                thresholds: dict[int, float] = {}
-
-                # One progress step per channel; advances as each threshold is found.
-                total = len(channel_indices)
-                self.operationProgress.emit(0, total)
-
-                # Process channels sequentially — only one full-resolution image is
-                # held in memory at a time, so peak RAM stays bounded for very large
-                # datasets (e.g. a whole mouse embryo). The per-cell reduction inside
-                # each channel is what uses all the cores.
-                with ThreadPoolExecutor(max_workers=n_threads) as pool:
-                    for done, ci in enumerate(channel_indices, start=1):
-                        ch = channels_snapshot[ci]
-                        data = _read_channel(ch)               # load whole channel
-                        dh, dw = data.shape[:2]
-
-                        if dh >= y1 and dw >= x1:
-                            flat_dat = np.ascontiguousarray(data[y0:y1, x0:x1]).ravel()
-                            means_lut = _cell_means(flat_dat, pool)
-                        else:
-                            # Rare: channel smaller than the box — self-contained.
-                            cy1, cx1 = min(y1, dh), min(x1, dw)
-                            fl = np.ascontiguousarray(working_labels[y0:cy1, x0:cx1]).ravel()
-                            fd = np.ascontiguousarray(data[y0:cy1, x0:cx1]).ravel().astype(np.float64)
-                            s = np.bincount(fl, weights=fd, minlength=max_label + 1)
-                            c = np.bincount(fl, minlength=max_label + 1)
-                            with np.errstate(invalid="ignore"):
-                                means_lut = np.where(c > 0, s / np.where(c > 0, c, 1), 0.0).astype(np.float32)
-                        # Cells outside the area have no mean (the box can hold
-                        # parts of them), so nothing downstream reads a partial one.
-                        means_lut[~in_area] = 0.0
-
-                        valid_means = means_lut[cell_ids]
-                        valid_means = valid_means[valid_means > 0]
-                        if valid_means.size > 1:
-                            try:
-                                val = thresh_fn(valid_means)
-                                if not np.isnan(val):
-                                    thresholds[ci] = float(val)
-                            except Exception:
-                                pass
-
-                        cell_means[ci] = means_lut
-                        data = None                            # free before next read
-                        self.operationProgress.emit(done, total)
+                try:
+                    cell_ids, cell_means, thresholds = measure_means(
+                        working_labels,
+                        [(ci, (lambda ch=channels_snapshot[ci]: _read_channel(ch))) for ci in channel_indices],
+                        image_hw=(h, w), area_mode=area["mode"], viewport=area["viewport"],
+                        polygons=area["polygons"], method=method, mask_name=mask_ch.name,
+                        progress=self.operationProgress.emit)
+                except NoCellsInArea as e:
+                    self.segmentationError.emit(str(e))
+                    return
 
                 self.thresholdMeansReady.emit(working_labels, cell_means, thresholds, mask_idx, cell_ids, inactive)
 
@@ -3302,21 +3093,10 @@ class MainWindow(QMainWindow):
         # We store the ORIGINAL label map (with 10k unique IDs) in mask_data,
         # but store the positivity classification in a LUT (pos_lut).
         # This allows per-cell contours and individual cell manipulation.
-        
-        # Classify EVERY real cell. The set of real cells comes from the label map
-        # (computed once alongside the means), NOT from `means_lut > 0`: a cell whose
-        # mean intensity in this channel is exactly 0 (no signal — common for a sparse
-        # marker on IMC ion-count data) is still a real cell and must be marked
-        # negative. Using `means_lut > 0` left those cells at state 0, which the
-        # renderer does not draw, so they silently vanished from the pos/neg mask.
-        pos_lut = np.zeros(len(means_lut), dtype=np.int16)
-        cell_ids = thresh_tab._cell_ids
-        if cell_ids is None:                      # fallback for pre-existing state
-            cell_ids = np.flatnonzero(means_lut > 0)
-        cell_ids = np.asarray(cell_ids)
-        cell_ids = cell_ids[cell_ids < len(means_lut)]
-        if len(cell_ids):
-            pos_lut[cell_ids] = np.where(means_lut[cell_ids] >= threshold, 2, 1).astype(np.int16)
+        # Every real cell is classified, including cells whose mean is 0 (see
+        # core.positivity.threshold_calls).
+        from opal_studio.core.positivity import threshold_calls
+        pos_lut = threshold_calls(means_lut, thresh_tab._cell_ids, threshold)
 
         # If no registered target yet, check for an existing cell mask for this marker
         if target_ch_idx == -1:

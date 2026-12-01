@@ -62,9 +62,12 @@ class Store:
             layer.id = f"L{self._next_layer}"
             self._next_layer += 1
 
-    def add_layer(self, ds: Dataset, layer: Layer) -> Layer:
+    def add_layer(self, ds: Dataset, layer: Layer, unique: bool = True) -> Layer:
+        """Add a layer, with an ID. unique=False keeps its name as is: a
+        positivity layer is named after its marker, as in the GUI."""
         with self._lock:
-            layer.name = ds.unique_name(layer.name)
+            if unique:
+                layer.name = ds.unique_name(layer.name)
             self._assign(layer)
             ds.layers.append(layer)
             return layer
