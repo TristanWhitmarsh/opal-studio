@@ -783,7 +783,8 @@ class MainWindow(QMainWindow):
 
     def _on_export_masks(self, target="mask"):
         if not self._image: return
-        
+        from opal_studio.core.io_formats import ome_tif_path, write_label_stack
+
         # 1. Collect all matching masks
         masks = []
         names = []
@@ -796,38 +797,24 @@ class MainWindow(QMainWindow):
                 is_match = True
             elif target == "cell" and ch.is_cell_mask:
                 is_match = True
-                
+
             if is_match and ch.mask_data is not None:
                 prefix = "Cell: " if ch.is_cell_mask else "Mask: "
                 masks.append(ch.mask_data)
                 names.append(prefix + ch.name)
-        
+
         if not masks:
             QMessageBox.information(self, "Export", f"No {label.lower()} found to export.")
             return
-            
+
         # 2. Ask for filename
         path, _ = QFileDialog.getSaveFileName(self, f"Export {label}", "", "OME-TIFF (*.ome.tif *.ome.tiff)")
         if not path: return
-        if not path.lower().endswith(".ome.tif") and not path.lower().endswith(".ome.tiff"):
-            path += ".ome.tif"
-            
+        path = ome_tif_path(path)
+
         # 3. Write OME-TIFF
         try:
-            data = np.stack(masks) # (C, H, W)
-            # Ensure uint16 or uint32 if labels are large
-            if data.max() < 65535:
-                data = data.astype(np.uint16)
-            else:
-                data = data.astype(np.uint32)
-                
-            tifffile.imwrite(
-                path,
-                data,
-                ome=True,
-                metadata={'axes': 'CYX', 'Channel': {'Name': names}},
-                compression='zlib'
-            )
+            write_label_stack(path, masks, names)
             self._status.showMessage(f"Exported {len(masks)} {label.lower()} to {Path(path).name}", 5000)
         except Exception as e:
             import traceback; traceback.print_exc()
@@ -837,69 +824,29 @@ class MainWindow(QMainWindow):
         label = "Masks" if target == "mask" else "Cells"
         path, _ = QFileDialog.getOpenFileName(self, f"Import {label}", "", "Images (*.ome.tif *.ome.tiff *.tif *.tiff)")
         if not path: return
-        
+
         try:
-            with tifffile.TiffFile(path) as tif:
-                series = tif.series[0]
-                data = series.asarray() # (C, H, W) or (H, W)
-                
-                # Handle single channel case
-                if data.ndim == 2:
-                    data = data[np.newaxis, ...]
-                
-                # Extract names from OME-XML
-                names = []
-                try:
-                    ome_xml = tif.ome_metadata
-                    if ome_xml:
-                        root = ET.fromstring(ome_xml)
-                        ns = {"ome": "http://www.openmicroscopy.org/Schemas/OME/2016-06"}
-                        channels = root.findall(".//ome:Channel", ns)
-                        if not channels:
-                            channels = root.findall(".//{*}Channel")
-                        for ch_xml in channels:
-                            names.append(ch_xml.get("Name") or ch_xml.get("ID"))
-                except:
-                    pass
-                
-                if len(names) < data.shape[0]:
-                    for i in range(len(names), data.shape[0]):
-                        names.append(f"Imported Mask {i}")
-                
-                # Add to model
-                imported_count = 0
-                for i in range(data.shape[0]):
-                    name = names[i]
-                    # Determine if it's a cell mask or normal mask
-                    is_cell = name.startswith("Cell: ")
-                    is_reg_mask = name.startswith("Mask: ")
-                    
-                    # If prefix is missing, use the target requested by the user
-                    final_is_cell = is_cell
-                    if not is_cell and not is_reg_mask:
-                        final_is_cell = (target == "cell")
-                    
-                    # Clean up name
-                    clean_name = name
-                    if is_cell: clean_name = name[len("Cell: "):]
-                    elif is_reg_mask: clean_name = name[len("Mask: "):]
-                    
-                    mask_data = data[i].astype(np.int32)
-                    contour_data = self._get_contour_data(mask_data)
-                    
-                    new_ch = Channel(
-                        name=clean_name,
-                        color=QColor(255, 255, 255),
-                        visible=True,
-                        is_mask=(not final_is_cell),
-                        is_cell_mask=final_is_cell,
-                        mask_data=mask_data,
-                        contour_data=contour_data,
-                        index=-1
-                    )
-                    self._channel_model.add_channel(new_ch)
-                    imported_count += 1
-                
+            from opal_studio.core.io_formats import mask_entries, read_label_stack
+            data, names = read_label_stack(path)
+
+            # Add to model
+            imported_count = 0
+            for clean_name, final_is_cell, mask_data in mask_entries(data, names, target):
+                contour_data = self._get_contour_data(mask_data)
+
+                new_ch = Channel(
+                    name=clean_name,
+                    color=QColor(255, 255, 255),
+                    visible=True,
+                    is_mask=(not final_is_cell),
+                    is_cell_mask=final_is_cell,
+                    mask_data=mask_data,
+                    contour_data=contour_data,
+                    index=-1
+                )
+                self._channel_model.add_channel(new_ch)
+                imported_count += 1
+
             self._status.showMessage(f"Imported {imported_count} {label.lower()}", 5000)
         except Exception as e:
             import traceback; traceback.print_exc()
@@ -936,7 +883,7 @@ class MainWindow(QMainWindow):
 
     def _on_export_contours(self):
         if not self._image: return
-        
+
         ch = self._channel_model.selected_channel()
         if ch and not ch.contour_data and self._contour_source(ch) is not None:
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -947,67 +894,17 @@ class MainWindow(QMainWindow):
         if not ch or not ch.contour_data:
             QMessageBox.warning(self, "Export Contours", "Please select a computed mask or cell channel with contours.")
             return
-            
+
         path, _ = QFileDialog.getSaveFileName(self, "Export Contours", f"{ch.name}_contours.geojson", "GeoJSON (*.geojson)")
         if not path: return
         if not path.endswith(".geojson"): path += ".geojson"
-        
+
         try:
-            import json
-            features = []
-            
-            for label_id, data in ch.contour_data.items():
-                polygons = data.get("polygons", [])
-                if not polygons: continue
-                
-                coordinates = []
-                for poly in polygons:
-                    ring = []
-                    # QPolygonF contains QPointF points
-                    for i in range(poly.count()):
-                        pt = poly.at(i)
-                        ring.append([pt.x(), pt.y()])
-                        
-                    # GeoJSON rings must be closed (first and last coordinate identical)
-                    if ring and ring[0] != ring[-1]:
-                        ring.append(ring[0])
-                        
-                    if len(ring) >= 4: # Minimum 4 points for a valid closed polygon (triangle: a, b, c, a)
-                        coordinates.append(ring)
-                        
-                if not coordinates: continue
-                
-                # Cells are QuPath detections, unnamed like QuPath's own. The label ID
-                # goes in the measurement table rather than the Hierarchy view.
-                feature = {
-                    "type": "Feature",
-                    "geometry": {
-                        "type": "Polygon",
-                        "coordinates": coordinates
-                    },
-                    "properties": {
-                        "objectType": "detection",
-                        "measurements": {"Label": int(label_id)}
-                    }
-                }
-                
-                if len(coordinates) > 1:
-                    # If multiple disconnected parts, represent as MultiPolygon
-                    feature["geometry"]["type"] = "MultiPolygon"
-                    feature["geometry"]["coordinates"] = [[ring] for ring in coordinates]
-                    
-                features.append(feature)
-                
-            geojson_col = {
-                "type": "FeatureCollection",
-                "features": features
-            }
-            
-            with open(path, 'w', encoding='utf-8') as f:
-                json.dump(geojson_col, f)
-                
+            from opal_studio.core.io_formats import contours_geojson, write_geojson
+            write_geojson(path, contours_geojson(
+                {label_id: self._qpoly_to_rings(data) for label_id, data in ch.contour_data.items()}))
             self._status.showMessage(f"Exported contours to {Path(path).name}", 5000)
-            
+
         except Exception as e:
             import traceback; traceback.print_exc()
             QMessageBox.critical(self, "Export Error", f"Could not export contours: {e}")
@@ -1019,74 +916,24 @@ class MainWindow(QMainWindow):
         if not path: return
 
         try:
-            import json
-            import cv2
             from PySide6.QtGui import QPolygonF
             from opal_studio.image_loader import _get_yx
+            from opal_studio.core.io_formats import contours_from_features, read_geojson_features
 
-            with open(path, 'r', encoding='utf-8') as f:
-                geojson_data = json.load(f)
-
-            # Accept the several shapes QuPath emits as well as our own export:
-            #   - a FeatureCollection: {"type": "FeatureCollection", "features": [...]}
-            #   - a bare list of features: [{...}, {...}]   (QuPath multi-object export)
-            #   - a single bare Feature: {"type": "Feature", ...}  (QuPath single-object export)
-            if isinstance(geojson_data, list):
-                features = geojson_data
-            elif isinstance(geojson_data, dict) and geojson_data.get("type") == "Feature":
-                features = [geojson_data]
-            else:
-                features = geojson_data.get("features", [])
+            features = read_geojson_features(path)
             if not features:
                 QMessageBox.information(self, "Load Contours", "No features found in GeoJSON file.")
                 return
 
             h, w = _get_yx(self._image.base_shape, self._image.axes, self._image.is_rgb)
-            labels = np.zeros((h, w), dtype=np.int32)
-            contour_data = {}
+            labels, rings = contours_from_features(features, h, w)
+            contour_data = {
+                label_id: {"polygons": [QPolygonF([QPointF(x, y) for x, y in ring]) for ring in entry["rings"]],
+                           "bbox": entry["bbox"]}
+                for label_id, entry in rings.items()
+            }
 
-            label_id = 1
-            for feat in features:
-                geom = feat.get("geometry", {})
-                geom_type = geom.get("type", "")
-                coords = geom.get("coordinates", [])
-
-                if geom_type == "Polygon" and coords:
-                    rings = [coords[0]]
-                elif geom_type == "MultiPolygon" and coords:
-                    rings = [sub[0] for sub in coords if sub]
-                else:
-                    continue
-
-                polygons = []
-                all_xs, all_ys = [], []
-                for ring_coords in rings:
-                    if len(ring_coords) < 3:
-                        continue
-                    # Coordinates are stored at pixel-centres (+0.5 offset from _get_contour_data).
-                    # Subtract 0.5 before rounding so each centre maps back to its origin pixel.
-                    pts_np = np.array([[c[0] - 0.5, c[1] - 0.5] for c in ring_coords], dtype=np.float64)
-                    pts_np = np.round(pts_np).astype(np.int32)
-                    pts_np[:, 0] = np.clip(pts_np[:, 0], 0, w - 1)
-                    pts_np[:, 1] = np.clip(pts_np[:, 1], 0, h - 1)
-                    cv2.fillPoly(labels, [pts_np], label_id)
-
-                    points = [QPointF(c[0], c[1]) for c in ring_coords]
-                    # Ensure closed ring in QPolygonF (consistent with _get_contour_data)
-                    if points[0].x() != points[-1].x() or points[0].y() != points[-1].y():
-                        points.append(points[0])
-                    polygons.append(QPolygonF(points))
-                    all_xs.extend(c[0] for c in ring_coords)
-                    all_ys.extend(c[1] for c in ring_coords)
-
-                if polygons:
-                    contour_data[label_id] = {
-                        "polygons": polygons,
-                        "bbox": [min(all_ys), min(all_xs), max(all_ys), max(all_xs)]
-                    }
-                    label_id += 1
-
-            if label_id == 1:
+            if not contour_data:
                 QMessageBox.information(self, "Load Contours", "No valid polygons found in the GeoJSON file.")
                 return
 
@@ -1101,7 +948,7 @@ class MainWindow(QMainWindow):
                 index=-1
             )
             self._channel_model.add_channel(new_ch)
-            self._status.showMessage(f"Loaded {label_id - 1} contours as mask from {Path(path).name}", 5000)
+            self._status.showMessage(f"Loaded {len(contour_data)} contours as mask from {Path(path).name}", 5000)
         except Exception as e:
             import traceback; traceback.print_exc()
             QMessageBox.critical(self, "Import Error", f"Could not load contours: {e}")
@@ -1124,46 +971,13 @@ class MainWindow(QMainWindow):
         if not path.endswith(".geojson"): path += ".geojson"
 
         try:
-            import json
-            features = []
+            from opal_studio.core.io_formats import regions_geojson, write_geojson
+            collection = regions_geojson([
+                (ch.name, {label_id: self._qpoly_to_rings(data) for label_id, data in ch.contour_data.items()})
+                for ch in regions])
+            write_geojson(path, collection)
 
-            for ch in regions:
-                for label_id, data in ch.contour_data.items():
-                    polygons = data.get("polygons", [])
-                    if not polygons: continue
-
-                    coordinates = []
-                    for poly in polygons:
-                        ring = []
-                        for j in range(poly.count()):
-                            pt = poly.at(j)
-                            ring.append([pt.x(), pt.y()])
-                        # GeoJSON rings must be explicitly closed (first coord == last coord).
-                        # Strip any existing closing duplicate first, then re-append, to avoid
-                        # a double-closing point when the stored QPolygonF is already closed.
-                        if len(ring) >= 2 and ring[0][0] == ring[-1][0] and ring[0][1] == ring[-1][1]:
-                            ring = ring[:-1]
-                        if len(ring) < 3:
-                            continue
-                        ring.append(ring[0])  # explicit closure
-                        coordinates.append(ring)
-
-                    if not coordinates: continue
-
-                    feature = {
-                        "type": "Feature",
-                        "geometry": {"type": "Polygon", "coordinates": coordinates},
-                        "properties": {"objectType": "annotation", "name": ch.name}
-                    }
-                    if len(coordinates) > 1:
-                        feature["geometry"]["type"] = "MultiPolygon"
-                        feature["geometry"]["coordinates"] = [[ring] for ring in coordinates]
-                    features.append(feature)
-
-            with open(path, 'w', encoding='utf-8') as f:
-                json.dump({"type": "FeatureCollection", "features": features}, f)
-
-            self._status.showMessage(f"Saved {len(features)} regions to {Path(path).name}", 5000)
+            self._status.showMessage(f"Saved {len(collection['features'])} regions to {Path(path).name}", 5000)
         except Exception as e:
             import traceback; traceback.print_exc()
             QMessageBox.critical(self, "Export Error", f"Could not save regions: {e}")
@@ -1173,23 +987,11 @@ class MainWindow(QMainWindow):
         if not path: return
 
         try:
-            import json
             from PySide6.QtGui import QPolygonF
             from opal_studio.channel_model import generate_spaced_colors
+            from opal_studio.core.io_formats import read_geojson_features, region_parts
 
-            with open(path, 'r', encoding='utf-8') as f:
-                geojson_data = json.load(f)
-
-            # Accept the several shapes QuPath emits as well as our own export:
-            #   - a FeatureCollection: {"type": "FeatureCollection", "features": [...]}
-            #   - a bare list of features: [{...}, {...}]   (QuPath multi-object export)
-            #   - a single bare Feature: {"type": "Feature", ...}  (QuPath single-object export)
-            if isinstance(geojson_data, list):
-                features = geojson_data
-            elif isinstance(geojson_data, dict) and geojson_data.get("type") == "Feature":
-                features = [geojson_data]
-            else:
-                features = geojson_data.get("features", [])
+            features = read_geojson_features(path)
             if not features:
                 QMessageBox.information(self, "Load Regions", "No features found in GeoJSON file.")
                 return
@@ -1198,25 +1000,13 @@ class MainWindow(QMainWindow):
                 1 for i in range(self._channel_model.rowCount())
                 if getattr(self._channel_model.channel(i), 'is_region', False)
             )
-            region_parts = []
-            for feat in features:
-                fallback_name = f"Region {existing_regions + len(region_parts) + 1}"
-                region_parts.extend(geojson_region_parts(feat, fallback_name))
+            parts = region_parts(features, existing_regions)
 
-            colors = generate_spaced_colors(len(region_parts) + existing_regions + 1)
+            colors = generate_spaced_colors(len(parts) + existing_regions + 1)
 
             imported_count = 0
-            for name, ring_coords in region_parts:
-                points = [QPointF(c[0], c[1]) for c in ring_coords]
-                # Normalise: strip any existing closing duplicate, then always re-append it.
-                # This matches the format that _simplify_contour produces for drawn regions,
-                # so drawPolyline renders a visually closed shape.
-                if len(points) >= 2 and points[0].x() == points[-1].x() and points[0].y() == points[-1].y():
-                    points = points[:-1]
-                if len(points) < 3:
-                    continue
-                points.append(points[0])  # explicit closure — first == last
-
+            for name, ring in parts:
+                points = [QPointF(x, y) for x, y in ring]
                 qpoly = QPolygonF(points)
                 xs = [pt.x() for pt in points]
                 ys = [pt.y() for pt in points]
@@ -1241,6 +1031,7 @@ class MainWindow(QMainWindow):
 
     def _on_export_types(self):
         if not self._image: return
+        from opal_studio.core.io_formats import ome_tif_path, write_label_stack
 
         masks = []
         names = []
@@ -1256,18 +1047,10 @@ class MainWindow(QMainWindow):
 
         path, _ = QFileDialog.getSaveFileName(self, "Save Types", "", "OME-TIFF (*.ome.tif *.ome.tiff)")
         if not path: return
-        if not path.lower().endswith(".ome.tif") and not path.lower().endswith(".ome.tiff"):
-            path += ".ome.tif"
+        path = ome_tif_path(path)
 
         try:
-            data = np.stack(masks).astype(np.uint8)
-            tifffile.imwrite(
-                path,
-                data,
-                ome=True,
-                metadata={'axes': 'CYX', 'Channel': {'Name': names}},
-                compression='zlib'
-            )
+            write_label_stack(path, masks, names, types=True)
             self._status.showMessage(f"Saved {len(masks)} type masks to {Path(path).name}", 5000)
         except Exception as e:
             import traceback; traceback.print_exc()
@@ -1279,40 +1062,19 @@ class MainWindow(QMainWindow):
 
         try:
             from opal_studio.channel_model import generate_spaced_colors
+            from opal_studio.core.io_formats import read_label_stack, type_entries
 
-            with tifffile.TiffFile(path) as tif:
-                data = tif.series[0].asarray()
-                if data.ndim == 2:
-                    data = data[np.newaxis, ...]
-
-                names = []
-                try:
-                    ome_xml = tif.ome_metadata
-                    if ome_xml:
-                        root = ET.fromstring(ome_xml)
-                        channels = root.findall(".//ome:Channel", {"ome": "http://www.openmicroscopy.org/Schemas/OME/2016-06"})
-                        if not channels:
-                            channels = root.findall(".//{*}Channel")
-                        for ch_xml in channels:
-                            names.append(ch_xml.get("Name") or ch_xml.get("ID"))
-                except Exception:
-                    pass
-
-                for i in range(len(names), data.shape[0]):
-                    names.append(f"Type {i}")
-
+            data, names = read_label_stack(path, fallback="Type {}")
             colors = generate_spaced_colors(data.shape[0])
 
             imported_count = 0
-            for i in range(data.shape[0]):
-                name = names[i]
-                clean_name = name[len("Type: "):] if name.startswith("Type: ") else name
+            for i, (clean_name, mask) in enumerate(type_entries(data, names)):
                 new_ch = Channel(
                     name=clean_name,
                     color=QColor(*colors[i % len(colors)]),
                     visible=True,
                     is_type_mask=True,
-                    mask_data=data[i].astype(np.int32),
+                    mask_data=mask,
                     index=-1
                 )
                 self._channel_model.add_channel(new_ch)
@@ -1663,13 +1425,8 @@ class MainWindow(QMainWindow):
             path += ".ome.tif"
 
         try:
-            tifffile.imwrite(
-                path,
-                rgb,
-                ome=True,
-                photometric="rgb",
-                metadata={"axes": "YXS"},
-            )
+            from opal_studio.core.io_formats import write_brightfield
+            write_brightfield(path, rgb)
             self._status.showMessage(f"Brightfield saved to {Path(path).name}", 5000)
         except Exception as e:
             import traceback; traceback.print_exc()
@@ -3550,39 +3307,15 @@ class MainWindow(QMainWindow):
     def _get_contour_data(self, labels: np.ndarray) -> dict:
         """Generate vector contours from a label image (Pre-cached as QPolygonF)."""
         try:
-            import cv2
-            objs = find_objects(labels)
+            from opal_studio.core.io_formats import label_contours
             contour_data = {}
-            
-            for i, loc in enumerate(objs):
-                if loc is None: continue
-                label_id = i + 1
-                
-                crop = labels[loc]
-                binary_crop = (crop == label_id).astype(np.uint8)
-                
-                # Use OpenCV for much faster contour finding
-                cnts, _ = cv2.findContours(binary_crop, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                if not cnts: continue
-                
-                polygons = []
-                offset = (loc[1].start + 0.5, loc[0].start + 0.5)   # (x, y)
-                for c in cnts:
-                    if len(c) < 3: continue
-                    # Offset back to original image space. Building the polygon
-                    # from one list is ~10x faster than appending point by point.
-                    pts = (c.reshape(-1, 2) + offset).tolist()
-                    qpoly = QPolygonF([QPointF(x, y) for x, y in pts])
-                    # Close the polygon
-                    qpoly.append(qpoly.at(0))
-                    polygons.append(qpoly)
-                
-                if polygons:
-                    contour_data[label_id] = {
-                        "polygons": polygons,
-                        "bbox": [loc[0].start, loc[1].start, loc[0].stop, loc[1].stop] # [y0, x0, y1, x1]
-                    }
-            
+            for label_id, entry in label_contours(labels).items():
+                # Building the polygon from one list is ~10x faster than
+                # appending point by point.
+                contour_data[label_id] = {
+                    "polygons": [QPolygonF([QPointF(x, y) for x, y in ring]) for ring in entry["polygons"]],
+                    "bbox": entry["bbox"],
+                }
             return contour_data
         except Exception as e:
             import traceback; traceback.print_exc()
