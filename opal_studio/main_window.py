@@ -27,7 +27,10 @@ from PySide6.QtWidgets import (
 )
 
 from opal_studio.cell_area import PolygonArea, cells_in_area, label_centroids
-from opal_studio.core.segment import normalize_channel, watershed as segment_watershed
+from opal_studio.core.segment import (
+    METHOD_NAMES, brightfield_inputs, normalize_channel, place_result, run_worker,
+    watershed as segment_watershed,
+)
 from opal_studio.channel_model import Channel, ChannelListModel
 from opal_studio.image_loader import (
     ImageData, open_image, open_spatialdata_collection,
@@ -71,10 +74,8 @@ _APP_TITLE = f"Opal Studio {_APP_VERSION}".rstrip()
 # hard limit; the channel's own slider adjusts it like any other.
 DECONVOLUTION_DISPLAY_MAX = 0.25
 
-# Largest area, in megapixels, that a brightfield segmentation run will read at
-# full resolution in one go. A whole-slide scan is orders of magnitude bigger;
-# above this the run stops and points at the region modes instead.
-BRIGHTFIELD_MAX_MEGAPIXELS = 120.0
+# Largest brightfield area one segmentation run reads (shared with the server).
+from opal_studio.core.segment import BRIGHTFIELD_MAX_MEGAPIXELS  # noqa: E402
 
 # A channel's limits start at these intensity percentiles. IMC channels are
 # mostly zero or near it and carry saturated hot pixels, so the maximum (a hot
@@ -2306,16 +2307,7 @@ class MainWindow(QMainWindow):
                 region_mode = params.get("region_mode", "full")
                 target_mode = params.get("target_mode", "new")
                 target_mask_index = params.get("target_mask_index", None)
-                method_names = {
-                    "stardist": "StarDist",
-                    "cellpose": "Cellpose",
-                    "omnipose": "Omnipose",
-                    "instanseg": "InstanSeg",
-                    "watershed": "Watershed",
-                    "mesmer": "Mesmer",
-                    "maskrcnn": "Mask R-CNN",
-                }
-                override_name = method_names.get(method, "Mask")
+                override_name = METHOD_NAMES.get(method, "Mask")
                 x = None
                 contour_data = None
                 input_channels_data = []
@@ -2399,31 +2391,8 @@ class MainWindow(QMainWindow):
                         rgb = np.repeat(rgb[..., None], 3, axis=-1)
                     rgb = rgb[..., :3]
 
-                    if stains:
-                        # A single-channel model gets the stain on its own. The
-                        # deconvolution returns optical density, so a stained
-                        # nucleus is already bright against dark background —
-                        # which is the polarity these models were trained on, and
-                        # why nothing is inverted here.
-                        from opal_studio.deconvolution import separate
-                        for stain in stains:
-                            od = separate(rgb, stain)
-                            p_lo, p_hi = np.percentile(od, (1, 99.8))
-                            data = np.clip((od - p_lo) / (p_hi - p_lo + 1e-6), 0, 1)
-                            input_channels_data.append(data.astype(np.float32))
-                            print(f"[Segmentation] {stain} from RGB: "
-                                  f"OD {od.min():.4f}-{od.max():.4f}, "
-                                  f"scaled on p1={p_lo:.4f} p99.8={p_hi:.4f}")
-                    else:
-                        # An H&E model takes the RGB itself. Scaled by the dtype's
-                        # own range rather than per-crop percentiles, which would
-                        # stretch the stain balance differently for every crop and
-                        # make the result depend on where you were looking.
-                        rgbf = rgb.astype(np.float32)
-                        top = (float(np.iinfo(self._image.dtype).max)
-                               if np.issubdtype(self._image.dtype, np.integer)
-                               else max(float(rgbf.max()), 1e-6))
-                        input_channels_data.append(np.clip(rgbf / top, 0.0, 1.0))
+                    input_channels_data.extend(
+                        brightfield_inputs(rgb, stains, self._image.dtype))
 
                     x = input_channels_data[0]
                     indices = []          # the loop below has nothing left to read
@@ -2460,18 +2429,6 @@ class MainWindow(QMainWindow):
                 
                 region_area = PolygonArea(region_polygons) if polygon_mode else None
 
-                def _keep_cells_in_regions(labels_crop, offset_y, offset_x):
-                    """Zero every cell whose centroid is outside the region polygons."""
-                    if labels_crop.max() <= 0:
-                        return labels_crop
-                    ids, cy, cx = label_centroids(labels_crop)
-                    inside = region_area.contains(cy + offset_y, cx + offset_x)
-                    if inside.all():
-                        return labels_crop
-                    lut = np.zeros(int(labels_crop.max()) + 1, dtype=labels_crop.dtype)
-                    lut[ids[inside]] = ids[inside]
-                    return lut[labels_crop]
-
                 def process_and_emit(out_labels, out_name, out_is_cell):
                     if out_labels is None: return
                     target_idx = -1
@@ -2486,67 +2443,14 @@ class MainWindow(QMainWindow):
                         existing_labels = target_ch.mask_data.copy() if target_ch.mask_data is not None else None
 
                     if region_mode == "visible":
-                        from skimage.segmentation import clear_border
-                        if out_labels.max() > 0:
-                            out_labels = clear_border(out_labels)
-
-                        if existing_labels is not None:
-                            # 1. remove cells in existing_labels that are inside the viewport but don't touch viewport bounds
-                            viewport_ext = existing_labels[v_top:v_bottom, v_left:v_right]
-                            if viewport_ext.shape[0] > 0 and viewport_ext.shape[1] > 0:
-                                top_b = viewport_ext[0, :]
-                                bot_b = viewport_ext[-1, :]
-                                left_b = viewport_ext[:, 0]
-                                right_b = viewport_ext[:, -1]
-                                border_ids = np.unique(np.concatenate([top_b, bot_b, left_b, right_b]))
-                                all_ids = np.unique(viewport_ext)
-                                ids_to_remove = np.setdiff1d(all_ids, border_ids)
-                                ids_to_remove = ids_to_remove[ids_to_remove > 0]
-                                if len(ids_to_remove) > 0:
-                                    mask_to_remove = np.isin(existing_labels, ids_to_remove)
-                                    existing_labels[mask_to_remove] = 0
-
-                            # 2. Add out_labels into existing_labels offsetting IDs
-                            if out_labels.max() > 0:
-                                max_id = existing_labels.max()
-                                mask_new = out_labels > 0
-                                existing_labels[v_top:v_bottom, v_left:v_right][mask_new] = out_labels[mask_new] + max_id
-                            final_labels = existing_labels
-                        else:
-                            # New mask, apply zeros outside
-                            full_labels = np.zeros(full_shape, dtype=out_labels.dtype)
-                            full_labels[v_top:v_bottom, v_left:v_right] = out_labels
-                            final_labels = full_labels
-
+                        box = (v_top, v_bottom, v_left, v_right)
                     elif polygon_mode:
-                        # Keep only cells whose centroid is inside a region polygon
-                        out_labels = _keep_cells_in_regions(out_labels, r_top, r_left)
-
-                        if existing_labels is not None and existing_labels.max() > 0:
-                            # Remove existing cells whose centroids are inside the regions
-                            ids, cy, cx = label_centroids(existing_labels)
-                            inside = region_area.contains(cy, cx)
-                            if inside.any():
-                                lut = np.arange(int(existing_labels.max()) + 1,
-                                                dtype=existing_labels.dtype)
-                                lut[ids[inside]] = 0
-                                existing_labels = lut[existing_labels]
-
-                        if existing_labels is not None:
-                            # Merge new detections into existing mask
-                            if out_labels.max() > 0:
-                                max_id = existing_labels.max()
-                                mask_new = out_labels > 0
-                                existing_labels[r_top:r_bottom, r_left:r_right][mask_new] = out_labels[mask_new] + max_id
-                            final_labels = existing_labels
-                        else:
-                            # New mask: place results at region bounding box, zeros elsewhere
-                            full_labels = np.zeros(full_shape, dtype=out_labels.dtype)
-                            if out_labels.max() > 0:
-                                full_labels[r_top:r_bottom, r_left:r_right] = out_labels
-                            final_labels = full_labels
+                        box = (r_top, r_bottom, r_left, r_right)
                     else:
-                        final_labels = out_labels
+                        box = (0, 0, 0, 0)
+                    final_labels = place_result(
+                        out_labels, region_mode=region_mode, full_shape=full_shape,
+                        existing_labels=existing_labels, box=box, region_area=region_area)
 
                     # Tile-based methods (e.g. custom InstanSeg) drive the bar to
                     # 100% on the last tile, but building one contour per cell can
@@ -2577,12 +2481,6 @@ class MainWindow(QMainWindow):
                     process_and_emit(labels, override_name, False)
                 else:
                     # Run deep learning models in a separate process
-                    from opal_studio.segmentation_engine import run_segmentation_task_pipe
-                    
-                    ctx = multiprocessing.get_context("spawn")
-                    parent_conn, child_conn = ctx.Pipe()
-                    stop_event = ctx.Event()
-
                     worker_params = params.copy()
                     worker_params["override_name"] = override_name
                     worker_params["crop_offset_y"] = v_top if region_mode == "visible" else (r_top if polygon_mode else 0)
@@ -2591,35 +2489,18 @@ class MainWindow(QMainWindow):
                     worker_params["target_mode"] = target_mode
                     worker_params["target_mask_index"] = target_mask_index
 
-                    proc = ctx.Process(target=run_segmentation_task_pipe, args=(child_conn, worker_params, input_channels_data, stop_event))
-                    proc.start()
-                    child_conn.close()
-                    self._segmentation_proc = proc
-                    self._seg_cancelled = False
+                    def _started(proc, _stop_event):
+                        self._segmentation_proc = proc
+                        self._seg_cancelled = False
 
-                    try:
-                        while True:
-                            try:
-                                msg = parent_conn.recv()
-                            except EOFError:
-                                if not self._seg_cancelled:
-                                    raise Exception("Worker process terminated unexpectedly.")
-                                break
-                            msg_type = msg.get("type")
-                            if msg_type == "tile_update":
-                                self.segmentationTileReady.emit(msg)
-                            elif msg_type == "result":
-                                for out_labels, out_name, out_is_cell in msg.get("results", []):
-                                    process_and_emit(out_labels, out_name, out_is_cell)
-                                break
-                            elif msg_type == "cancelled":
-                                break
-                            elif msg_type == "error":
-                                raise Exception(f"Worker Error: {msg.get('error')}\n{msg.get('traceback')}")
-                    finally:
-                        proc.join(timeout=5)
-                        parent_conn.close()
+                    def _finished():
                         self._segmentation_proc = None
+
+                    run_worker(worker_params, input_channels_data,
+                               on_tile=self.segmentationTileReady.emit,
+                               on_result=process_and_emit,
+                               on_start=_started, on_finish=_finished,
+                               cancelled=lambda: self._seg_cancelled)
                 if not self._seg_cancelled:
                     print(f"[Segmentation] Result emitted.")
             except Exception as e:

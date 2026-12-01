@@ -100,6 +100,32 @@ class ImageDataSource:
                 pass
         return np.asarray(get_tile(img, level, channel, ys, xs))
 
+    def read_rgb(self, ys: slice, xs: slice) -> np.ndarray:
+        """A window of a brightfield RGB scan at full resolution, (h, w, 3).
+
+        Only the chunks under the window are read (see read). Values as the
+        GUI's get_tile(img, 0, None, ...) returns them.
+        """
+        from opal_studio.image_loader import ZarrV3Array, _slice_array, get_tile
+        if not self.is_rgb:
+            raise ValueError("not a brightfield RGB scan")
+        img = self._img
+        info = img.levels[0]
+        rgb = None
+        if info._cache is not None:
+            rgb = _slice_array(info._cache, img.axes, True, None, ys, xs)
+        elif info._zarr is not None and not isinstance(info._zarr, ZarrV3Array):
+            try:
+                rgb = _slice_array(info._zarr, img.axes, True, None, ys, xs)
+            except Exception:
+                rgb = None
+        if rgb is None:
+            rgb = get_tile(img, 0, None, ys, xs)
+        rgb = np.asarray(rgb)
+        if rgb.ndim == 2:
+            rgb = np.repeat(rgb[..., None], 3, axis=-1)
+        return rgb[..., :3]
+
     def reference(self, store_path) -> dict:
         """The source_image block of a project saved at *store_path*."""
         from opal_studio import project_io

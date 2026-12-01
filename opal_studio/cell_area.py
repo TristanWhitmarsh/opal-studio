@@ -96,13 +96,48 @@ class PolygonArea:
                 & (corners[0] == corners[2]) & (corners[0] == corners[3]))
         unsure = np.flatnonzero(~sure)
         if len(unsure):
-            from PySide6.QtCore import QPointF, Qt
-            from PySide6.QtGui import QPolygonF
-            polys = [QPolygonF([QPointF(x, y) for x, y in p]) for p in self.polygons]
-            for i in unsure:
-                p = QPointF(float(cx[i]) + 0.5, float(cy[i]) + 0.5)
-                inside[i] = any(q.containsPoint(p, Qt.FillRule.OddEvenFill) for q in polys)
+            px_ = cx[unsure] + 0.5
+            py_ = cy[unsure] + 0.5
+            hit = np.zeros(len(unsure), dtype=bool)
+            for p in self.polygons:
+                hit |= contains_odd_even(p, px_, py_)
+            inside[unsure] = hit
         return inside
+
+
+def _qfuzzy_equal(a, b):
+    """Qt's qFuzzyCompare for doubles."""
+    return np.abs(a - b) * 1000000000000. <= np.minimum(np.abs(a), np.abs(b))
+
+
+def contains_odd_even(polygon, px, py) -> np.ndarray:
+    """Which points (px, py) a polygon contains, by the odd-even rule.
+
+    A NumPy port of Qt's QPolygonF::containsPoint(pt, Qt::OddEvenFill), so the
+    answer is Qt's, without needing Qt: each edge [y1, y2) (from the lower to the
+    higher end) crossing the point's row at or left of the point counts once;
+    (fuzzily) horizontal edges are skipped; the ring closes back to its start.
+    """
+    pts = np.asarray(polygon, dtype=np.float64)
+    px = np.asarray(px, dtype=np.float64)
+    py = np.asarray(py, dtype=np.float64)
+    if len(pts) == 0:
+        return np.zeros(px.shape, dtype=bool)
+    starts = pts
+    ends = np.roll(pts, -1, axis=0)            # each vertex to the next, and the last back to the first
+    x1, y1, x2, y2 = starts[:, 0], starts[:, 1], ends[:, 0], ends[:, 1]
+    keep = ~_qfuzzy_equal(y1, y2)
+    x1, y1, x2, y2 = x1[keep], y1[keep], x2[keep], y2[keep]
+    swap = y2 < y1
+    x1, x2 = np.where(swap, x2, x1), np.where(swap, x1, x2)
+    y1, y2 = np.where(swap, y2, y1), np.where(swap, y1, y2)
+    direction = np.where(swap, -1, 1)
+    winding = np.zeros(px.shape, dtype=np.int64)
+    for k in range(len(x1)):                   # few edges or few points: either way cheap
+        in_band = (py >= y1[k]) & (py < y2[k])
+        x = x1[k] + ((x2[k] - x1[k]) / (y2[k] - y1[k])) * (py - y1[k])
+        winding += np.where(in_band & (x <= px), direction[k], 0)
+    return (winding % 2) != 0
 
 
 def cells_in_area(labels: np.ndarray, mode: str, viewport=None, polygons=None):

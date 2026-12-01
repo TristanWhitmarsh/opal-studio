@@ -21,6 +21,7 @@ from PySide6.QtGui import (
 )
 
 from opal_studio.channel_model import ChannelListModel, Channel
+from opal_studio.core import models as _models
 
 class CollapsiblePanel(QWidget):
     """A simple collapsible section with a native QToolButton toggle."""
@@ -608,21 +609,17 @@ class StarDistTab(QWidget):
         
 
     #: Models that take a three-channel RGB image. Everything else takes one.
-    RGB_MODELS = {"2D_versatile_he"}
+    RGB_MODELS = _models.RGB_MODELS["stardist"]
 
     def _build_model_catalog(self):
-        """Every model on offer.
+        """Every model on offer (see core.models.catalog).
 
         StarDist's own pretrained models (data None) are fetched by StarDist.
         Opal Studio's are listed whether or not they have been downloaded yet, and
         fetched the first time they are run.
         """
-        from opal_studio import model_store as ms
-        catalog = [(n, None) for n in
-                   ("2D_versatile_fluo", "2D_paper_dsb2018", "2D_versatile_he")]
-        catalog += [(m.name, ms.ref(m.key)) for m in ms.for_method("stardist")]
-        catalog += [(k.split("/", 1)[1], ms.ref(k)) for k in ms.local_models("stardist")]
-        return _dedupe(catalog)
+        from opal_studio.core.models import catalog
+        return catalog("stardist")
 
     def _refresh_models(self):
         """Offer only the models that match the selected channel.
@@ -747,7 +744,7 @@ class CellposeTab(QWidget):
         self._on_model_changed()
 
     #: Built-in models trained on a cytoplasm/membrane channel plus a nuclear one.
-    TWO_CHANNEL_MODELS = {"cyto", "cyto2", "cyto3"}
+    TWO_CHANNEL_MODELS = _models.CELLPOSE_TWO_CHANNEL
 
     #: (diameter, cell probability threshold, flow threshold) for each built-in
     #: model. The cyto models segment whole cells and take Cellpose's own default
@@ -805,10 +802,8 @@ class CellposeTab(QWidget):
 
     def _scan_models(self):
         """Opal Studio's Cellpose models, fetched on first use, plus local ones."""
-        from opal_studio import model_store as ms
-        entries = [(m.name, ms.ref(m.key)) for m in ms.for_method("cellpose")]
-        entries += [(k.split("/", 1)[1], ms.ref(k)) for k in ms.local_models("cellpose")]
-        for name, data in _dedupe(entries):
+        from opal_studio.core.models import catalog
+        for name, data in catalog("cellpose"):
             if self._model_combo.findText(name) == -1:
                 self._model_combo.addItem(name, data)
 
@@ -923,14 +918,10 @@ class OmniposeTab(QWidget):
 
     def _scan_models(self):
         """Omnipose models someone has placed in the models directory."""
-        from opal_studio import model_store as ms
-        for base in ms.search_dirs():
-            models_dir = base / "omnipose"
-            if not models_dir.is_dir():
-                continue
-            for path in sorted(models_dir.iterdir()):
-                if path.is_file() and path.suffix not in (".txt", ".ipynb"):
-                    self._model_combo.addItem(f"Custom: {path.name[:30]}...", str(path))
+        from opal_studio.core.models import catalog
+        for name, data in catalog("omnipose"):
+            if data is not None:
+                self._model_combo.addItem(name, data)
 
     def _on_run(self):
         if self._channel_combo.currentIndex() < 0: return
@@ -1177,10 +1168,10 @@ class InstanSegTab(QWidget):
         self._refresh_models()
 
     #: The brightfield model takes an RGB image; the others take channels.
-    RGB_MODELS = {"brightfield_nuclei"}
+    RGB_MODELS = _models.RGB_MODELS["instanseg"]
 
     #: Models that take any number of channels; the other channel models take one.
-    MULTICHANNEL_MODELS = {"fluorescence_nuclei_and_cells"}
+    MULTICHANNEL_MODELS = _models.INSTANSEG_MULTICHANNEL
 
     def _single_channel(self) -> bool:
         model = self._model_combo.currentText()
@@ -1201,19 +1192,14 @@ class InstanSegTab(QWidget):
         self._channels_combo.set_checked([self._channels_combo.itemText(rows.index(keep))])
 
     def _build_model_catalog(self):
-        """Every model on offer.
+        """Every model on offer (see core.models.catalog).
 
         InstanSeg fetches its zoo models itself (data None). single_channel_nuclei
         is in InstanSeg's releases but not the installed library's index, so Opal
         Studio fetches it; it and Opal Studio's own models are fetched on first use.
         """
-        from opal_studio import model_store as ms
-        catalog = [("single_channel_nuclei", ms.ref("instanseg/single_channel_nuclei")),
-                   ("fluorescence_nuclei_and_cells", None),
-                   ("brightfield_nuclei", None)]
-        catalog += [(m.name, ms.ref(m.key)) for m in ms.for_method("instanseg")]
-        catalog += [(k.split("/", 1)[1], ms.ref(k)) for k in ms.local_models("instanseg")]
-        return _dedupe(catalog)
+        from opal_studio.core.models import catalog
+        return catalog("instanseg")
 
     def _refresh_models(self):
         """Offer only the models that match the selected channels."""
@@ -1299,7 +1285,8 @@ class MesmerTab(QWidget):
         form.addRow("Compartment:", self._compartment_combo)
 
         # API Key
-        self._api_key = QLineEdit("0eJIjCpR.fYenvVnMb4ZAKCjxYnjZ1R2V6kvLdq5V")
+        from opal_studio.core.segment import MESMER_DEFAULT_TOKEN
+        self._api_key = QLineEdit(MESMER_DEFAULT_TOKEN)
         self._api_key.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         form.addRow("API Key:", self._api_key)
 
@@ -1377,11 +1364,9 @@ class MesmerTab(QWidget):
 
     def _scan_models(self):
         """Opal Studio's Mesmer models, fetched on first use, plus local ones."""
-        from opal_studio import model_store as ms
-        entries = [(m.name, ms.ref(m.key)) for m in ms.for_method("mesmer")]
-        entries += [(k.split("/", 1)[1], ms.ref(k)) for k in ms.local_models("mesmer")]
-        for name, data in _dedupe(entries):
-            if self._model_combo.findText(name) == -1:
+        from opal_studio.core.models import catalog
+        for name, data in catalog("mesmer"):
+            if data is not None and self._model_combo.findText(name) == -1:
                 self._model_combo.addItem(name, data)
 
     def _on_model_changed(self, index):
@@ -1465,9 +1450,9 @@ class MaskRCNNTab(QWidget):
 
     BRIGHTFIELD = "Brightfield (RGB)"
     #: Models trained on brightfield RGB scans only.
-    RGB_MODELS = {"Tissue nucleus H&E", "Tissue nucleus IHC"}
+    RGB_MODELS = _models.RGB_MODELS["maskrcnn"]
     #: Models trained on fluorescence only.
-    CHANNEL_MODELS = {"Fluorescent cytoplasm"}
+    CHANNEL_MODELS = _models.CHANNEL_ONLY_MODELS["maskrcnn"]
     #: The cytoplasm model takes a cytoplasm channel and, optionally, a nuclear one.
     CYTOPLASM = "Fluorescent cytoplasm"
     #: Typical object diameter in micrometres: a nucleus, or a whole cell.
@@ -1589,10 +1574,8 @@ class MaskRCNNTab(QWidget):
 
     def _build_model_catalog(self):
         """nucleAIzer's models, fetched on first use, plus any local ones."""
-        from opal_studio import model_store as ms
-        catalog = [(m.name, ms.ref(m.key)) for m in ms.for_method("maskrcnn")]
-        catalog += [(k.split("/", 1)[1], ms.ref(k)) for k in ms.local_models("maskrcnn")]
-        return _dedupe(catalog)
+        from opal_studio.core.models import catalog
+        return catalog("maskrcnn")
 
     def _refresh_channels(self):
         current = self._channel_combo.currentText()

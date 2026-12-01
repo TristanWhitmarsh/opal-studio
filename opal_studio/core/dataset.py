@@ -128,6 +128,8 @@ class Dataset:
         active = default_active(source.channel_names) if source.channel_names else []
         for i, name in enumerate(source.channel_names):
             ds.layers.append(Layer(name, "channel", channel=i, active=active[i]))
+        if source.is_rgb:
+            ds.layers.append(stain_layer())
         return ds
 
     # ── Geometry ────────────────────────────────────────────────────────────
@@ -195,18 +197,40 @@ class Dataset:
     def layers_of(self, *kinds: str) -> list[Layer]:
         return [l for l in self.layers if l.kind in kinds]
 
-    def read_channel(self, layer: Layer) -> np.ndarray:
-        """An image layer's values over this dataset's window, as float32.
+    def window(self, window=None) -> tuple[int, int, int, int]:
+        """(y0, y1, x0, x1) in source coordinates of a window in dataset coordinates."""
+        if window is None:
+            return self.y0, self.y1, self.x0, self.x1
+        y0, y1, x0, x1 = window
+        return self.y0 + y0, self.y0 + y1, self.x0 + x0, self.x0 + x1
+
+    def read_channel(self, layer: Layer, window=None) -> np.ndarray:
+        """An image layer's values over this dataset (or a window of it, in
+        dataset coordinates), as float32.
 
         A source channel is read from the file (this window only); a derived
-        channel is the array it holds.
+        channel is the array it holds; a stain channel is separated out of the
+        brightfield RGB (optical density).
         """
         if layer.kind == "derived" and layer.data is not None:
-            return np.asarray(layer.data).astype(np.float32)
+            data = np.asarray(layer.data)
+            if window is not None:
+                y0, y1, x0, x1 = window
+                data = data[y0:y1, x0:x1]
+            return data.astype(np.float32)
         if layer.kind != "channel" or layer.channel is None:
             raise ValueError(f"{layer.name} is not an image channel")
-        raw = self.source.read(layer.channel, slice(self.y0, self.y1), slice(self.x0, self.x1))
+        y0, y1, x0, x1 = self.window(window)
+        if layer.channel < 0:
+            from opal_studio.deconvolution import separate
+            return separate(self.source.read_rgb(slice(y0, y1), slice(x0, x1)),
+                            layer.display.get("deconvolution", "hematoxylin")).astype(np.float32)
+        raw = self.source.read(layer.channel, slice(y0, y1), slice(x0, x1))
         return np.asarray(raw).astype(np.float32)
+
+    def read_rgb(self, window=None) -> np.ndarray:
+        y0, y1, x0, x1 = self.window(window)
+        return self.source.read_rgb(slice(y0, y1), slice(x0, x1))
 
     def read_raw(self, layer: Layer) -> np.ndarray:
         """As read_channel, but in the channel's own dtype (for positivity)."""
@@ -224,33 +248,251 @@ class Dataset:
 # Operations
 # ──────────────────────────────────────────────────────────────────────────────
 
-def segment(ds: Dataset, channels: list[Layer], method: str, params: dict | None = None,
-            progress: Progress | None = None) -> tuple[np.ndarray, dict]:
-    """Label map of *method* on *channels* of *ds*, and the parameters used.
+def stain_layer(stain: str = "hematoxylin") -> Layer:
+    """The channel a brightfield scan offers: a stain separated out of its RGB,
+    as the GUI's Hematoxylin channel (computed on demand, no pixels of its own)."""
+    return Layer(stain.capitalize(), "channel", channel=-1, display={"deconvolution": stain},
+                 origin="separated from the brightfield RGB")
 
-    Each channel is normalised and the channels are summed, as in the GUI.
+
+def is_stain(layer: Layer) -> bool:
+    return layer.kind == "channel" and layer.channel is not None and layer.channel < 0
+
+
+@dataclass
+class Area:
+    """Where a run looks, in dataset coordinates (the GUI's region modes).
+
+    mode "full"; "box" (x, y, width, height), as the GUI's "visible" mode (cells
+    cut by the box's edge are dropped); "region" / "regions": polygons (lists of
+    (x, y)), only cells whose centre is inside one are kept.
     """
+    mode: str = "full"
+    box: Optional[tuple] = None
+    polygons: Optional[list] = None
+    gui_mode: str = "full"
+
+    @classmethod
+    def full(cls):
+        return cls("full", gui_mode="full")
+
+    @classmethod
+    def of_box(cls, x, y, width, height):
+        return cls("box", box=(float(x), float(y), float(width), float(height)), gui_mode="visible")
+
+    @classmethod
+    def of_regions(cls, polygons, one_region: bool):
+        polys = [[(float(px), float(py)) for px, py in p] for p in polygons if len(p) >= 3]
+        if not polys:
+            raise ValueError("the region has no outline with at least three points")
+        return cls("region" if one_region else "regions", polygons=polys,
+                   gui_mode="selected_region" if one_region else "regions")
+
+    def bounds(self, height: int, width: int) -> tuple[int, int, int, int]:
+        """(top, bottom, left, right): the window a run reads, as the GUI computes it."""
+        import math
+        if self.mode == "full":
+            return 0, height, 0, width
+        if self.mode == "box":
+            x, y, w, h = self.box
+            top, left = int(max(0, y)), int(max(0, x))
+            bottom, right = int(min(height, y + h)), int(min(width, x + w))
+            if top >= bottom or left >= right:
+                raise ValueError("The box is completely outside the image.")
+            return top, bottom, left, right
+        ys = [p[1] for poly in self.polygons for p in poly]
+        xs = [p[0] for poly in self.polygons for p in poly]
+        top, bottom = int(math.floor(min(ys))), int(math.ceil(max(ys)))
+        left, right = int(math.floor(min(xs))), int(math.ceil(max(xs)))
+        top, left = int(max(0, top)), int(max(0, left))
+        bottom, right = int(min(height, bottom)), int(min(width, right))
+        if top >= bottom or left >= right:
+            raise ValueError("The region bounding box is outside the image.")
+        return top, bottom, left, right
+
+
+def model_entry(method: str, model: Optional[str]):
+    """(name, data) of a model in the method's catalogue (core.models)."""
+    from opal_studio.core.models import catalog
+    from opal_studio.core.segment import DEFAULT_MODELS
+    name = model or DEFAULT_MODELS.get(method)
+    entries = catalog(method)
+    for test in (lambda n: n == name, lambda n: n.casefold() == str(name).casefold()):
+        hits = [e for e in entries if test(e[0])]
+        if hits:
+            return hits[0]
+    raise ValueError(f"{method} has no model {name!r}; available: {', '.join(n for n, _ in entries)}")
+
+
+def _worker_params(method, model_name, model_data, used, rgb):
+    """What the GUI's tab sends for this run (minus what the run adds)."""
+    if method == "stardist":
+        return dict(model_name=model_name, model_folder=model_data or model_name,
+                    use_default_thresh=used["prob_thresh"] is None,
+                    prob_thresh=used["prob_thresh"] if used["prob_thresh"] is not None else 0.5,
+                    nms_thresh=used["nms_thresh"])
+    if method == "cellpose":
+        return dict(model_name=model_name, model_path=model_data, diameter=used["diameter"],
+                    cellprob_threshold=used["cellprob_threshold"], flow_threshold=used["flow_threshold"])
+    if method == "omnipose":
+        return dict(model_name=model_name, model_path=model_data, diameter=used["diameter"],
+                    mask_threshold=used["mask_threshold"], flow_threshold=used["flow_threshold"])
+    if method == "instanseg":
+        return dict(model_name=model_name, model_path=model_data, pixel_size=used["pixel_size"],
+                    fill_holes=used["fill_holes"], keep_largest=used["keep_largest"])
+    if method == "mesmer":
+        ws = ("radius", "maxima_threshold", "maxima_smooth", "interior_threshold", "interior_smooth",
+              "small_objects_threshold", "fill_holes_threshold", "exclude_border")
+        return dict(model_path=model_data, api_key=used["api_key"], pixel_size=used["pixel_size"],
+                    compartment=used["compartment"], watershed_kwargs={k: used[k] for k in ws})
+    if method == "maskrcnn":
+        return dict(model_name=model_name, model_path=model_data, pixel_size=used["pixel_size"],
+                    diameter=used["diameter"], smoothing=used["smoothing"], confidence=used["confidence"],
+                    nms_threshold=used["nms_threshold"], fill_holes=used["fill_holes"],
+                    keep_largest=used["keep_largest"])
+    raise ValueError(f"unknown method {method!r}")
+
+
+def check_inputs(method: str, model: Optional[str], channels: list, rgb: bool) -> None:
+    """The GUI tabs' rules on what each model takes, as errors."""
+    from opal_studio.core import models as M
+    n = len(channels)
+    if rgb and n:
+        raise ValueError("use either the brightfield RGB scan or channels, not both")
+    if not rgb and not n:
+        raise ValueError("no input: give channels, or the RGB scan")
+    if method == "watershed":
+        if rgb:
+            raise ValueError("watershed takes channels (for a brightfield scan, its Hematoxylin channel)")
+        return
+    rgb_only = model in M.RGB_MODELS.get(method, set())
+    if rgb_only and not rgb:
+        raise ValueError(f"{model} takes the brightfield RGB scan (channels=['rgb'])")
+    if rgb and model in M.CHANNEL_ONLY_MODELS.get(method, set()):
+        raise ValueError(f"{model} takes fluorescence channels, not the RGB scan")
+    if rgb and method in ("omnipose", "mesmer"):
+        raise ValueError(f"{method} takes channels, not the RGB scan")
+    if rgb:
+        return
+    if method == "cellpose":
+        limit = 2 if model in M.CELLPOSE_TWO_CHANNEL else 1
+        if n > limit:
+            raise ValueError(f"cellpose {model} takes {'a membrane and an optional nuclear channel' if limit == 2 else 'one channel'}")
+    elif method == "instanseg":
+        if n > 1 and model not in M.INSTANSEG_MULTICHANNEL:
+            raise ValueError(f"InstanSeg {model} takes one channel; fluorescence_nuclei_and_cells takes several")
+    elif method == "mesmer":
+        limit = 2 if model in (None, "Default (DeepCell)") else 1
+        if n > limit:
+            raise ValueError("Mesmer takes a nuclear and an optional membrane channel"
+                             if limit == 2 else "a trained Mesmer model takes the nuclear channel only")
+    elif method == "maskrcnn":
+        limit = 2 if model == "Fluorescent cytoplasm" else 1
+        if n > limit:
+            raise ValueError("Mask R-CNN takes one channel (Fluorescent cytoplasm: cytoplasm, then nuclear)")
+    elif n > 1:
+        raise ValueError(f"{method} takes one channel")
+
+
+def run_segmentation(ds: Dataset, channels: list[Layer], method: str, params: dict | None = None, *,
+                     model: Optional[str] = None, rgb: bool = False, area: Optional[Area] = None,
+                     existing: Optional[np.ndarray] = None, progress: Progress | None = None,
+                     on_start=None, cancelled=lambda: False):
+    """Segment *ds*, as the GUI's Segmentation panel does.
+
+    channels: image layers (normalised and, for watershed, summed); or rgb=True
+    for the brightfield scan itself. area: where to look (default the whole
+    dataset). existing: a label map to merge into (the GUI's "overwrite
+    selected mask"), changed in place. Returns ([(labels, name, is_cell)], the
+    parameters used, details).
+    """
+    from opal_studio.cell_area import PolygonArea
     from opal_studio.core import segment as seg
 
     spec = seg.METHODS.get(method)
     if spec is None:
         raise ValueError(f"unknown method {method!r}; available: {', '.join(seg.METHODS)}")
-    used = spec.resolve(params)
-    if not channels:
-        raise ValueError("no channels given")
-    x = None
-    for layer in channels:
-        if progress:
-            progress(f"reading {layer.name} ({ds.width}x{ds.height})")
-        data = seg.normalize_channel(ds.read_channel(layer))
-        x = data if x is None else x + data
-    if progress:
-        progress(f"running {method}")
+    area = area or Area.full()
+    model_name, model_data = (None, None) if method == "watershed" else model_entry(method, model)
+    check_inputs(method, model_name, channels, rgb)
+    used = spec.resolve(params, {"model": model_name, "rgb": rgb, "local": False})
+    H, W = ds.height, ds.width
+    top, bottom, left, right = area.bounds(H, W)
+    window = (top, bottom, left, right)
+    say = progress or (lambda m: None)
+
+    # ── Inputs, as the GUI reads them ───────────────────────────────────────
+    stains = [l.display.get("deconvolution", "hematoxylin") for l in channels if is_stain(l)]
+    inputs, x = [], None
+    if rgb or stains:
+        megapixels = (bottom - top) * (right - left) / 1e6
+        if megapixels > seg.BRIGHTFIELD_MAX_MEGAPIXELS:
+            raise ValueError(
+                f"The requested area is {megapixels:.0f} megapixels, over the "
+                f"{seg.BRIGHTFIELD_MAX_MEGAPIXELS:.0f} MP limit for one run. Crop the dataset, "
+                f"or segment a box or region of it.")
+        say(f"reading the brightfield RGB ({megapixels:.1f} MP)")
+        inputs = seg.brightfield_inputs(ds.read_rgb(window), stains, ds.source.dtype)
+        x = inputs[0]
+    else:
+        for layer in channels:
+            say(f"reading {layer.name} ({right - left}x{bottom - top})")
+            data = seg.normalize_channel(ds.read_channel(layer, window))
+            inputs.append(data)
+            x = data if x is None else x + data
+
+    # ── Run ─────────────────────────────────────────────────────────────────
+    raw = []
     if method == "watershed":
-        labels = seg.watershed(x, **used)
-    else:                                  # pragma: no cover - METHODS guards this
-        raise ValueError(f"{method} is not implemented")
-    return np.asarray(labels).astype(np.int32, copy=False), used
+        say("running watershed")
+        raw.append((np.asarray(seg.watershed(x, **used)), seg.METHOD_NAMES["watershed"], False))
+    else:
+        from opal_studio import model_store
+        data = model_data
+        if model_store.is_ref(data):
+            key = data[len(model_store.STORE_PREFIX):]
+            if model_store.find(key) is None:
+                say(f"downloading model {key}")
+            data = model_store.resolve(data)
+        wp = _worker_params(method, model_name, data, used, rgb)
+        wp.update(method=method, override_name=seg.METHOD_NAMES.get(method, "Mask"),
+                  crop_offset_y=top if area.mode != "full" else 0,
+                  crop_offset_x=left if area.mode != "full" else 0,
+                  full_shape=[H, W], target_mode="new", target_mask_index=None)
+        say(f"running {method} ({model_name}) in a worker process")
+        state = {"tiles": 0}
+
+        def on_tile(msg):
+            state["tiles"] += 1
+            if state["tiles"] % 10 == 1 or msg.get("tile_idx", 0) + 1 == msg.get("n_tiles"):
+                say(f"tile {msg.get('tile_idx', 0) + 1}/{msg.get('n_tiles', '?')}")
+
+        seg.run_worker(wp, inputs, on_tile=on_tile,
+                       on_result=lambda labels, name, is_cell: raw.append((labels, name, is_cell)),
+                       on_start=on_start, cancelled=cancelled)
+
+    # ── Place each result, as the GUI does ──────────────────────────────────
+    region_area = PolygonArea(area.polygons) if area.polygons else None
+    results = []
+    for labels, name, is_cell in raw:
+        if labels is None:
+            continue
+        target = existing.copy() if existing is not None else None
+        final = seg.place_result(np.asarray(labels), region_mode=area.gui_mode, full_shape=(H, W),
+                                 existing_labels=target, box=window, region_area=region_area)
+        results.append((np.asarray(final), name, bool(is_cell)))
+    info = {"model": model_name, "window": window, "inputs": len(inputs), "rgb": rgb}
+    return results, used, info
+
+
+def segment(ds: Dataset, channels: list[Layer], method: str, params: dict | None = None,
+            progress: Progress | None = None) -> tuple[np.ndarray, dict]:
+    """The first label map of run_segmentation over the whole dataset, and the
+    parameters used."""
+    results, used, _ = run_segmentation(ds, channels, method, params, progress=progress)
+    if not results:
+        raise ValueError(f"{method} returned no result")
+    return np.asarray(results[0][0]).astype(np.int32, copy=False), used
 
 
 EXPAND_MODES = ("watershed", "labelmap")
