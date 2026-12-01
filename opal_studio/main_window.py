@@ -3206,48 +3206,9 @@ class MainWindow(QMainWindow):
 
         def _run():
             try:
-                real_clusters = np.unique(cluster_labels)
-                real_clusters = real_clusters[real_clusters >= 0]
-
-                # Step 1: per-cluster, per-marker positivity fraction → state
-                # State: 1 = positive, 2 = negative, 0 = neutral/mixed
-                cluster_states: dict[int, dict[str, int]] = {}
-                for cluster_id in real_clusters:
-                    cells = cell_ids[cluster_labels == cluster_id]
-                    states_for_cluster: dict[str, int] = {}
-                    for marker_name, lut in marker_luts.items():
-                        max_cell = int(cells.max()) if len(cells) else 0
-                        if max_cell >= len(lut):
-                            safe_lut = np.zeros(max_cell + 1, dtype=np.int16)
-                            safe_lut[:len(lut)] = lut
-                        else:
-                            safe_lut = lut
-                        cell_states = safe_lut[cells]
-                        valid = cell_states[cell_states > 0]
-                        if len(valid) == 0:
-                            states_for_cluster[marker_name] = 0
-                            continue
-                        pos_fraction = float(np.sum(valid == 2)) / len(valid)
-                        if pos_fraction >= pos_cutoff:
-                            states_for_cluster[marker_name] = 1
-                        elif pos_fraction <= neg_cutoff:
-                            states_for_cluster[marker_name] = 2
-                        else:
-                            states_for_cluster[marker_name] = 0
-                    cluster_states[int(cluster_id)] = states_for_cluster
-
-                # Step 2: match each cluster to the first matching phenotype
-                cluster_to_type: dict[int, str] = {}
-                for cluster_id in real_clusters:
-                    c_states = cluster_states[int(cluster_id)]
-                    assigned = None
-                    for type_name, criteria in definitions.items():
-                        if not criteria:
-                            continue
-                        if all(c_states.get(m, 0) == req for m, req in criteria.items()):
-                            assigned = type_name
-                            break
-                    cluster_to_type[int(cluster_id)] = assigned or "Unknown"
+                from opal_studio.core.phenotype import cluster_types
+                cluster_to_type = cluster_types(cell_ids, cluster_labels, marker_luts, definitions,
+                                                pos_cutoff, neg_cutoff)
 
                 self.clusterTypesIdentified.emit(cluster_to_type)
 
@@ -3295,20 +3256,14 @@ class MainWindow(QMainWindow):
 
         # Build per-marker positivity maps: 0=background, 1=negative, 2=positive
         # ch.mask_data is the label map; ch.pos_lut maps label -> positivity state
-        cell_positivity: dict[str, np.ndarray] = {}
+        from opal_studio.core.phenotype import positivity_maps
+        layers = []
         for i in range(self._channel_model.rowCount()):
             ch = self._channel_model.channel(i)
             if ch.is_cell_mask and ch.mask_data is not None and ch.pos_lut is not None:
                 key = ch.source_marker if ch.source_marker else ch.name
-                label_map = ch.mask_data
-                lut = ch.pos_lut
-                max_label = int(label_map.max())
-                if max_label >= len(lut):
-                    safe_lut = np.zeros(max_label + 1, dtype=np.int16)
-                    safe_lut[:len(lut)] = lut
-                else:
-                    safe_lut = lut
-                cell_positivity[key] = safe_lut[label_map]
+                layers.append((key, ch.mask_data, ch.pos_lut))
+        cell_positivity: dict[str, np.ndarray] = positivity_maps(layers)
 
         if not cell_positivity:
             self._ops_panel.stop_loading()
@@ -3317,57 +3272,19 @@ class MainWindow(QMainWindow):
 
         def _run():
             try:
-                some_map = next(iter(cell_positivity.values()))
-                h, w = some_map.shape
+                from opal_studio.core.phenotype import gate
 
-                from opal_studio.channel_model import generate_spaced_colors
-                colors = generate_spaced_colors(len(definitions) + 10)
+                def _on_type(type_name, type_data, color_rgb):
+                    # Signal compatibility: is_cell_mask=False, source_marker="", is_type_mask=True
+                    self.segmentationResultReady.emit(type_data, type_name, False, QColor(*color_rgb),
+                                                      None, "", True, -1, None, False, None)
 
-                total_types = len(definitions)
-                identified_count = 0
-                any_identified_mask = np.zeros((h, w), dtype=bool)
-
-                for i, (type_name, criteria) in enumerate(definitions.items()):
-                    if not criteria:
-                        self.operationProgress.emit(i+1, total_types)
-                        continue
-
-                    valid_mask = np.ones((h, w), dtype=bool)
-                    criteria_met = True
-                    for marker_name, required_state in criteria.items():
-                        if marker_name in cell_positivity:
-                            # pos_lut values: 1=negative, 2=positive
-                            target_val = 2 if required_state == 1 else 1
-                            valid_mask &= (cell_positivity[marker_name] == target_val)
-                        else:
-                            criteria_met = False
-                            break
-
-                    if criteria_met and np.any(valid_mask):
-                        any_identified_mask |= valid_mask
-                        type_data = np.zeros((h, w), dtype=np.uint8)
-                        type_data[valid_mask] = 1 # Binary mask for this type
-                        
-                        color_rgb = colors[i % len(colors)]
-                        row_color = QColor(*color_rgb)
-                        
-                        # We use the existing result handler to handle thread-safe model addition
-                        # We pass is_cell_mask=False and use source_marker="" for types.
-                        # Wait, we need it to be is_type_mask. 
-                        # I'll update _on_segmentation_complete once more to handle this.
-                        # Signal compatibility: is_cell_mask=False, source_marker="", is_type_mask=True
-                        self.segmentationResultReady.emit(type_data, type_name, False, row_color, None, "", True, -1, None, False, None)
-                        identified_count += 1
-                    
-                    self.operationProgress.emit(i+1, total_types)
+                types, unknown_data = gate(cell_positivity, definitions,
+                                           progress=self.operationProgress.emit, on_type=_on_type)
+                identified_count = len(types)
 
                 # Add Unknown phenotype for cells that matched nothing
-                # some_map > 0 covers all pixels that belong to any cell (neg or pos)
-                is_cell = (some_map > 0)
-                unknown_mask = is_cell & (~any_identified_mask)
-                if np.any(unknown_mask):
-                    unknown_data = np.zeros((h, w), dtype=np.uint8)
-                    unknown_data[unknown_mask] = 1
+                if unknown_data is not None:
                     self.segmentationResultReady.emit(unknown_data, "Unknown", False, QColor(128, 128, 128), None, "", True, -1, None, False, None)
                     identified_count += 1
 

@@ -286,83 +286,27 @@ class PhenotypingTab(QWidget):
             item.setForeground(QBrush(Qt.GlobalColor.black))
 
     def save_to_csv(self, path):
-        import csv
-        with open(path, 'w', newline='') as f:
-            writer = csv.writer(f)
-            # Header: Marker, Type1, Type2, ...
-            header = ["Marker"] + self._cell_types
-            writer.writerow(header)
-            
-            for ch_name in self._channel_names:
-                row = [ch_name]
-                for c_type in self._cell_types:
-                    state = self._cell_states.get((ch_name, c_type), 0)
-                    # Use symbols: + for Pos, - for Neg, empty for None
-                    val = ""
-                    if state == 1: val = "+"
-                    elif state == 2: val = "-"
-                    row.append(val)
-                writer.writerow(row)
+        from opal_studio.core.phenotype import write_csv
+        write_csv(path, self._cell_types, self._channel_names, self._cell_states)
 
     def load_from_csv(self, path):
-        import csv
-        with open(path, 'r') as f:
-            reader = csv.reader(f)
-            header = next(reader)
-            if not header or header[0] != "Marker":
-                raise ValueError("Invalid CSV format. First column must be 'Marker'.")
-            
-            new_types = header[1:]
-            
-            # Read all states from CSV into a temporary map
-            csv_states = {}
-            for row in reader:
-                if not row: continue
-                ch_name = row[0]
-                for i, val in enumerate(row[1:]):
-                    if i >= len(new_types): break
-                    c_type = new_types[i]
-                    state = 0
-                    if val == "+": state = 1
-                    elif val == "-": state = 2
-                    csv_states[(ch_name, c_type)] = state
-            
-            # The table is the current channels down the side and this file's cell
-            # types across the top, matched up by marker name. So the file replaces
-            # what was there outright, and only markers that are actually channels
-            # are kept.
-            #
-            # Both halves matter. Merging into the old states would leave behind
-            # the cell types this file drops, and filtering to the channel list is
-            # what clears markers a previous file — or a project saved against a
-            # different image — left in the table. Neither kind of leftover is
-            # visible in the table, but both are saved back into the project and
-            # reappear later.
-            self._channel_names = self._current_channel_names()
-            known = set(self._channel_names)
-
-            self._cell_types = new_types
-            self._cell_states = {(ch, ct): st for (ch, ct), st in csv_states.items()
-                                 if st and ch in known}
-
-            ignored = sorted({ch for ch, _ in csv_states} - known)
-            self._refresh_table_ui()
-            return ignored
+        """Replace the table with a CSV's cell types, for the markers that are
+        channels; returns the markers it ignored (see core.phenotype.read_csv)."""
+        from opal_studio.core.phenotype import read_csv
+        new_types, states, ignored = read_csv(path, self._current_channel_names())
+        self._channel_names = self._current_channel_names()
+        self._cell_types = new_types
+        self._cell_states = states
+        self._refresh_table_ui()
+        return ignored
 
     def get_phenotype_definitions(self) -> dict:
         """
         Returns a mapping from cell_type -> dict(marker_name -> state).
         States are 1 for Pos, 2 for Neg. 0 is ignored.
         """
-        definitions = {}
-        for c_type in self._cell_types:
-            criteria = {}
-            for ch_name in self._channel_names:
-                state = self._cell_states.get((ch_name, c_type), 0)
-                if state != 0:
-                    criteria[ch_name] = state
-            definitions[c_type] = criteria
-        return definitions
+        from opal_studio.core.phenotype import definitions
+        return definitions(self._cell_types, self._cell_states, self._channel_names)
 
     def export_state(self) -> dict:
         """Serialise the phenotyping table to a JSON-friendly dict.
@@ -370,22 +314,13 @@ class PhenotypingTab(QWidget):
         Only non-empty (Pos/Neg) cells are stored; markers are kept by name so
         the table survives even if the current channel set differs on reload.
         """
-        return {
-            "cell_types": list(self._cell_types),
-            "states": [[ch, ct, int(st)]
-                       for (ch, ct), st in self._cell_states.items() if st],
-        }
+        from opal_studio.core.phenotype import state_to_dict
+        return state_to_dict(self._cell_types, self._cell_states)
 
     def import_state(self, state: dict) -> None:
         """Restore the phenotyping table from :meth:`export_state` output."""
-        self._cell_types = list(state.get("cell_types", []))
-        self._cell_states = {}
-        for entry in state.get("states", []):
-            try:
-                ch, ct, st = entry
-            except (TypeError, ValueError):
-                continue
-            self._cell_states[(ch, ct)] = int(st)
+        from opal_studio.core.phenotype import dict_to_state
+        self._cell_types, self._cell_states = dict_to_state(state)
         self._refresh_rows()
 
     def clear(self):
