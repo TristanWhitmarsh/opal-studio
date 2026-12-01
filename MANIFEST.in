@@ -2,7 +2,7 @@
 # Python modules setuptools finds by itself. Listed explicitly — a blanket
 # `graft .` would also sweep in untracked working files (Projects/, notebooks,
 # model_weights.h5, model_release/) and the downloaded model weights.
-include README.md LICENSE MODELS.md requirements.txt
+include README.md LICENSE MODELS.md MCP_TOOLS.md requirements.txt
 recursive-include opal_studio *.png *.ico
 # The vendored Matterport Mask R-CNN code's MIT licence.
 include opal_studio/maskrcnn/LICENSE

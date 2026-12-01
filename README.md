@@ -467,10 +467,13 @@ Treat this as a starting point rather than a rule.
 - Keep one clean cell label mask for downstream positivity, phenotyping, and clustering.
 - Save masks/cells before closing if you want to reuse generated label maps in another session.
 
-## MCP Server (Preview)
+## MCP Server
 
 Opal Studio's analysis can also run without the GUI, as tools for Claude and other
-[MCP](https://modelcontextprotocol.io) clients. It needs Python 3.10 and the `mcp` extra:
+[MCP](https://modelcontextprotocol.io) clients: ask in plain language ("segment the
+nuclei in this image with Cellpose, expand them by 3 px, call CD3 positivity and count
+the CD3+ cells") and the client calls the tools. It needs Python 3.10 and the `mcp`
+extra:
 
 ```bash
 pip install -e ".[mcp]"        # in a Python 3.10 environment
@@ -478,29 +481,39 @@ opal-studio-mcp                # speaks MCP over stdio
 ```
 
 To use it from Claude Code, register the command, either with
-`claude mcp add opal-studio -- /path/to/env/bin/opal-studio-mcp` or with a `.mcp.json` in
-the project folder:
+`claude mcp add --scope user opal-studio -- /path/to/env/bin/opal-studio-mcp` (every
+folder) or with a `.mcp.json` in the project folder:
 
 ```json
 {"mcpServers": {"opal-studio": {"type": "stdio", "command": "C:\\path\\to\\env\\Scripts\\opal-studio-mcp.exe"}}}
 ```
 
 Images, masks and results stay on the server under short IDs (datasets `D1`, layers
-`L1`); tools return short text summaries. Available so far:
+`L1`); tools return short text summaries, never pixels. A project saved with
+`save_project` opens in the GUI, and a GUI project opens with `open_data`, so you can
+move between the two at any point.
 
-| Tool | What it does |
+| Area | Tools |
 | --- | --- |
-| `open_data` | Open an image file or SpatialData folder (lazily: nothing but metadata is read). |
-| `crop` | A new dataset from a rectangle (px or µm); reads only that region, when needed. |
-| `segment` | Segment channels (watershed so far); the description lists each method's parameters and defaults. |
-| `mask_op` | Expand a mask (watershed or label-map mode). |
-| `summarize` | Object counts and sizes per mask; intensity statistics per channel. |
-| `list_layers`, `close_dataset` | List a dataset's layers; close datasets. |
-| `job` | Status, result or cancellation of long operations, which run as background jobs. |
+| Data | `open_data` (images, SpatialData, projects), `list_layers`, `crop`, `set_options` (pixel size), `save_project`, `close_dataset` |
+| Pre-processing | `preprocess` (Filter and Merge tabs), `make_brightfield` |
+| Segmentation | `segment` (watershed, StarDist, Cellpose, Omnipose, InstanSeg, Mesmer, Mask R-CNN; full image, box or regions; new mask or overwrite), `list_models`, `download_models` |
+| Masks | `mask_op` (expand, filter by size, merge, CellSampler) |
+| Positivity | `add_region`, `measure`, `positivity` (threshold or AI), `set_thresholds`, `edit_layers` (active, rename, delete) |
+| Cell types | `phenotypes` (the phenotype table, CSV in/out), `identify_cells` (gating or from clusters), `cluster` (k-means, PhenoGraph, … with optional t-SNE/UMAP) |
+| Files | `import_file`, `export` (the File menu's formats, plus the cell table as Parquet/AnnData) |
+| Results | `summarize` (counts, sizes, intensities, cells per type) |
+| Jobs | `job` (status, wait, cancel): long operations run as background jobs |
 
-The server and the GUI run the same code (`opal_studio/core/`), so they give the same
-results. While serving, the process's stdout carries protocol messages only: anything
-else written there — by libraries, C code or worker processes — goes to stderr.
+Every tool, parameter and default is listed in [MCP_TOOLS.md](MCP_TOOLS.md) (generated
+from the tools themselves by `python tools/mcp_reference.py`).
+
+The server and the GUI run the same code (`opal_studio/core/`), and the test suite
+checks that they give the same results: identical for the CPU methods, and within a
+small tolerance for deep-learning models. TensorFlow and PyTorch models run in worker
+processes, as in the GUI. While serving, the process's stdout carries protocol messages
+only: anything else written there (by libraries, C code or worker processes) goes to
+stderr.
 
 ## License
 

@@ -13,10 +13,12 @@ Data stays on the server: open_data returns a dataset ID (D1, ...), and layers
 (channels and masks) have IDs (L1, ...); refer to them by ID or name. Tools return
 short text summaries, never pixel data.
 
-Typical chain: open_data -> crop (optional, to work on a region) -> segment ->
-mask_op (e.g. expand nuclei to cells) -> summarize. Long operations run as jobs:
-if a tool replies with a job ID, poll it with job(id=..., action='wait').
-Close datasets you no longer need with close_dataset.
+Typical chain: open_data (an image or a saved project) -> crop (optional) ->
+preprocess (optional) -> segment -> mask_op (e.g. expand nuclei to cells) ->
+positivity (per-marker calls on the cell mask) -> phenotypes + identify_cells
+(cell types) and/or cluster -> summarize / export / save_project (opens in the GUI).
+Long operations run as jobs: if a tool replies with a job ID, poll it with
+job(id=..., action='wait'). Close datasets you no longer need with close_dataset.
 """
 
 
