@@ -46,10 +46,17 @@ class ImageDataSource:
     the same reader the GUI uses (``image_loader.get_tile``).
     """
 
-    def __init__(self, img, description: str, pixel_size: Optional[float] = None):
+    def __init__(self, img, description: str, pixel_size: Optional[float] = None, *,
+                 backend: str = "ome-tiff", image_name: Optional[str] = None,
+                 slice_index: Optional[int] = None):
         from opal_studio.image_loader import _get_yx
         self._img = img
         self.description = description
+        # What a project needs to refer back to this image (see reference()).
+        self.path = Path(img.path)
+        self.backend = backend
+        self.image_name = image_name
+        self.slice_index = slice_index
         self.height, self.width = (int(v) for v in _get_yx(img.base_shape, img.axes, img.is_rgb))
         self.is_rgb = bool(img.is_rgb)
         self.channel_names = [] if self.is_rgb else list(img.channel_names)
@@ -92,6 +99,15 @@ class ImageDataSource:
             except Exception:
                 pass
         return np.asarray(get_tile(img, level, channel, ys, xs))
+
+    def reference(self, store_path) -> dict:
+        """The source_image block of a project saved at *store_path*."""
+        from opal_studio import project_io
+        img = self._img
+        return project_io.make_source_reference(
+            img.path, Path(store_path), backend=self.backend, base_shape=img.base_shape,
+            axes=img.axes, channel_names=img.channel_names,
+            image_name=self.image_name, slice_index=self.slice_index)
 
     def close(self) -> None:
         tif = getattr(self._img, "_tif", None)
@@ -182,8 +198,8 @@ def open_path(path: str | Path, slice_index: int | str | None = None):
     if p.is_dir():
         kind = _zarr_folder_kind(p)
         if kind == "project":
-            raise ValueError(f"{p.name} is an Opal Studio project; opening projects "
-                             f"is not supported by the server yet")
+            raise ValueError(f"{p.name} is an Opal Studio project: open it as a project "
+                             f"(core.project.dataset_from_project)")
         if kind != "spatialdata":
             raise ValueError(f"{p.name} is neither an image file nor a SpatialData folder")
         from opal_studio.image_loader import open_spatialdata_collection
@@ -200,7 +216,8 @@ def open_path(path: str | Path, slice_index: int | str | None = None):
             if not 0 <= index < len(names):
                 raise ValueError(f"slice {index} out of range: {p.name} has {len(names)}")
         img = collection.open_image(index)
-        source = ImageDataSource(img, f"{p.name} [{names[index]}]")
+        source = ImageDataSource(img, f"{p.name} [{names[index]}]", backend="spatialdata",
+                                 image_name=names[index], slice_index=index)
         return source, {"kind": "spatialdata", "slice": index, "slices": names}
     if slice_index not in (None, 0, "0"):
         raise ValueError("slice only applies to SpatialData folders")

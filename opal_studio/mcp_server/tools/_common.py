@@ -60,39 +60,84 @@ def fmt_um(value: float) -> str:
     return f"{value:.3g}"
 
 
+_KIND_LABEL = {"channel": "channels", "derived": "derived channels", "mask": "masks",
+               "positivity": "positivity layers", "type": "cell types", "region": "regions"}
+
+
 def describe_dataset(ds_id: str, ds: Dataset, detail: bool = False) -> str:
     src = ds.source
-    channels = [l for l in ds.layers if l.kind == "channel"]
-    masks = [l for l in ds.layers if l.kind == "mask"]
     size = f"{ds.width} x {ds.height} px"
     if ds.pixel_size:
         size += (f" ({fmt_um(ds.width * ds.pixel_size)} x {fmt_um(ds.height * ds.pixel_size)} µm"
                  f" at {fmt_um(ds.pixel_size)} µm/px)")
     else:
-        size += " (pixel size unknown)"
+        size += " (pixel size unknown: set it with set_options for µm values)"
     window = ""
-    if (ds.y0, ds.x0, ds.y1, ds.x1) != (0, 0, src.height, src.width):
+    if not ds.is_full_image:
         window = f"; window x[{ds.x0}:{ds.x1}] y[{ds.y0}:{ds.y1}] of {src.width} x {src.height}"
     lines = [f"Dataset {ds_id}: {src.description}, {size}{window}"]
+    if ds.project_path:
+        lines.append(f"From project {ds.project_path}")
     if src.is_rgb:
-        lines.append("Brightfield RGB scan (no marker channels; not segmentable by the server yet).")
-    n_active = sum(l.active for l in channels)
-    lines.append(f"{len(channels)} channels ({n_active} active), {len(masks)} masks")
+        lines.append("Brightfield RGB scan: its Hematoxylin channel is computed from the RGB.")
+    counts = []
+    for kind, label in _KIND_LABEL.items():
+        layers = ds.layers_of(kind)
+        if not layers:
+            continue
+        if kind == "channel":
+            counts.append(f"{len(layers)} channels ({sum(l.active for l in layers)} active)")
+        else:
+            counts.append(f"{len(layers)} {label}")
+    lines.append(", ".join(counts) or "no layers")
+    if ds.phenotypes.get("cell_types"):
+        lines.append(f"Phenotypes defined: {', '.join(ds.phenotypes['cell_types'])}")
+    if ds.clustering is not None:
+        n = len(set(int(c) for c in ds.clustering.labels if c >= 0))
+        lines.append(f"Clustering: {n} clusters over {len(ds.clustering.cell_ids):,} cells")
+    if ds.brightfield is not None:
+        lines.append("Virtual brightfield image: yes")
     if detail:
         lines.append(layer_table(ds))
     return "\n".join(lines)
 
 
 def layer_table(ds: Dataset) -> str:
+    """Channels as a compact list, then one line per other layer."""
+    import textwrap
     rows = []
+    channels = ds.layers_of("channel")
+    if channels:
+        items = [f"{l.id} {l.name}{'' if l.active else ' (inactive)'}" for l in channels]
+        rows.append(textwrap.fill("; ".join(items), width=110,
+                                  initial_indent="  Channels: ", subsequent_indent="    "))
     for l in ds.layers:
         if l.kind == "channel":
-            rows.append(f"  {l.id:<5} channel  {l.name}{'' if l.active else '  (inactive)'}")
-        else:
-            st = label_stats(l.data)
-            rows.append(f"  {l.id:<5} mask     {l.name}: {st['objects']:,} objects"
-                        + (f"  [{l.origin}]" if l.origin else ""))
+            continue
+        rows.append(f"  {l.id:<5} {l.kind:<10} {l.name}: {layer_summary(l)}")
     return "\n".join(rows) if rows else "  (no layers)"
+
+
+def layer_summary(l) -> str:
+    """One line on what a layer holds."""
+    import numpy as np
+    if l.kind == "derived":
+        text = f"image {l.data.shape[1]}x{l.data.shape[0]}{'' if l.active else ' (inactive)'}"
+    elif l.kind in ("mask", "positivity"):
+        st = label_stats(l.labels() if l.kind == "mask" else l.data)
+        text = f"{st['objects']:,} objects"
+        if l.kind == "positivity" and l.pos_lut is not None:
+            lut = np.asarray(l.pos_lut)
+            pos, neg = int((lut == 2).sum()), int((lut == 1).sum())
+            text = f"{pos:,} positive / {pos + neg:,} cells ({pos / max(1, pos + neg):.1%})"
+    elif l.kind == "type":
+        text = f"{float((np.asarray(l.data) > 0).mean()):.1%} of the area"
+    elif l.kind == "region":
+        n = sum(len(r) for r in (l.rings or {}).values())
+        text = f"{n} outline{'s' if n != 1 else ''}"
+    else:
+        text = ""
+    return text + (f"  [{l.origin}]" if l.origin else "")
 
 
 def run_or_job(app: App, title: str, work: Callable[[Job], str], wait_seconds: float) -> str:

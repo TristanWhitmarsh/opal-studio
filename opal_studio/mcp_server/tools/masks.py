@@ -38,12 +38,12 @@ def register(server, app: App) -> None:
 
         def work(job):
             job.step(f"expanding {src.name} by {pixels} px ({mode})")
-            labels = expand(src.data, pixels, mode)
+            labels = expand(src.labels(), pixels, mode)
             job.check()
             layer = app.store.add_layer(ds, Layer(
                 name or f"{src.name}_Expand", "mask", data=labels,
                 origin=f"{src.name} expanded {pixels} px ({mode})"))
-            before, after = label_stats(src.data), label_stats(labels, ds.pixel_size)
+            before, after = label_stats(src.labels()), label_stats(labels, ds.pixel_size)
             text = (f"Created mask {layer.id} '{layer.name}' in {ds_id}: {after['objects']:,} objects "
                     f"(from {before['objects']:,}).")
             if after["objects"] and before["objects"]:

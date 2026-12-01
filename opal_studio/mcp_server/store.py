@@ -69,12 +69,24 @@ class Store:
             ds.layers.append(layer)
             return layer
 
+    #: Groups of layer kinds a tool can ask for by one name.
+    KIND_GROUPS = {"image": ("channel", "derived"),
+                   "labels": ("mask", "positivity", "type")}
+
     @staticmethod
-    def layer(ds: Dataset, ref: str, kind: Optional[str] = None) -> Layer:
+    def layer(ds: Dataset, ref: str, kind=None) -> Layer:
         """A layer by ID ("L3"), exact name, case-insensitive name, or a unique
-        part of a name ("191Ir" for "191Ir_DNA")."""
-        pool = [l for l in ds.layers if kind is None or l.kind == kind]
-        what = f"{kind} layer" if kind else "layer"
+        part of a name ("191Ir" for "191Ir_DNA").
+
+        kind restricts the search: a layer kind, a tuple of kinds, or "image"
+        (channels and derived channels) / "labels" (masks, positivity, types).
+        """
+        if isinstance(kind, str):
+            kinds = Store.KIND_GROUPS.get(kind, (kind,))
+        else:
+            kinds = tuple(kind) if kind else None
+        pool = [l for l in ds.layers if kinds is None or l.kind in kinds]
+        what = f"{kind if isinstance(kind, str) else '/'.join(kinds)} layer" if kinds else "layer"
         r = ref.strip()
         for test in (lambda l: l.id.upper() == r.upper(),
                      lambda l: l.name == r,

@@ -45,7 +45,7 @@ def register(server, app: App) -> None:
             raise ValueError("segmenting brightfield RGB scans is not supported by the server yet")
         if method not in METHODS:
             raise ValueError(f"unknown method {method!r}; available: {', '.join(METHODS)}")
-        layers = [app.store.layer(ds, c, kind="channel") for c in channels]
+        layers = [app.store.layer(ds, c, kind="image") for c in channels]
         used = METHODS[method].resolve(params)      # check params before starting the job
 
         def work(job):

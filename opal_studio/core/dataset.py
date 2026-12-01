@@ -11,6 +11,7 @@ store or arrays in memory behaves the same.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -21,15 +22,84 @@ from opal_studio.core.source import ChannelSource
 Progress = Callable[[str], None]
 
 
+#: Layer kinds. "channel" is read from the source; the others hold arrays in
+#: the dataset's coordinates.
+LAYER_KINDS = ("channel", "derived", "mask", "positivity", "type", "region")
+
+
 @dataclass
 class Layer:
+    """One row of the GUI's channel list, without Qt.
+
+    channel     image channel read from the source (index ``channel``)
+    derived     image computed from channels (preprocessing): ``data`` float
+    mask        segmentation: ``data`` is the label map; or, for the GUI's
+                binary expanded masks, ``data`` binary and ``aux`` the labels
+    positivity  per-marker positivity: ``data`` the cell label map, ``pos_lut``
+                the call per label (0 background, 1 negative, 2 positive),
+                ``source_marker`` the marker
+    type        cell type / cluster: ``data`` a binary mask
+    region      drawn or imported outline: ``rings`` {id: [(N, 2) x,y arrays]}
+    """
     name: str
-    kind: str                           # "channel" or "mask"
-    channel: Optional[int] = None       # source channel index (kind "channel")
-    data: Optional[np.ndarray] = None   # label map (kind "mask"), dataset coordinates
-    active: bool = True                 # channels: included in positivity (later)
+    kind: str
+    channel: Optional[int] = None
+    data: Optional[np.ndarray] = None
+    aux: Optional[np.ndarray] = None
+    pos_lut: Optional[np.ndarray] = None
+    source_marker: str = ""
+    rings: Optional[dict] = None
+    color: Optional[tuple] = None
+    display: dict = field(default_factory=dict)   # GUI display state, kept on round trip
+    active: bool = True                 # image channels: included in positivity
     origin: str = ""                    # how it was made, for summaries
     id: str = ""                        # assigned by whoever registers it
+
+    @property
+    def is_image(self) -> bool:
+        return self.kind in ("channel", "derived")
+
+    def labels(self) -> np.ndarray:
+        """The label map of a mask-like layer: one integer ID per object.
+
+        As the GUI's instance_labels: the kept label map of an expanded mask,
+        else the map itself, else a binary mask split into 4-connected objects.
+        """
+        from opal_studio.core.masks import instance_labels
+        if self.data is None:
+            raise ValueError(f"{self.name} has no label map")
+        return instance_labels(_LabelView(self.data, self.aux))
+
+
+class _LabelView:
+    """What core.masks.instance_labels expects of a channel."""
+    def __init__(self, mask_data, processed_data):
+        self.mask_data, self.processed_data = mask_data, processed_data
+
+
+@dataclass
+class Clustering:
+    """A clustering result (the GUI keeps these on MainWindow and the heatmap tab)."""
+    cell_ids: np.ndarray
+    labels: np.ndarray
+    working_labels: Optional[np.ndarray] = None
+    names: dict = field(default_factory=dict)       # cluster id -> name
+    heatmap: Optional[np.ndarray] = None            # clusters x channels, mean intensity
+    heatmap_cluster_ids: list = field(default_factory=list)
+    heatmap_channels: list = field(default_factory=list)
+    metrics: str = ""
+    embedding: dict = field(default_factory=dict)   # "tsne"/"umap" -> (n, 2)
+
+
+@dataclass
+class Measurements:
+    """Per-cell means of a mask (the GUI's Thresholds tab keeps these)."""
+    mask: str                                       # name of the mask they were taken on
+    labels: np.ndarray                              # the cell label map used
+    cell_ids: np.ndarray                            # the cells in the measured area
+    means: dict = field(default_factory=dict)       # channel name -> LUT by label
+    thresholds: dict = field(default_factory=dict)  # channel name -> threshold
+    method: str = ""
 
 
 @dataclass
@@ -42,6 +112,12 @@ class Dataset:
     pixel_size: Optional[float] = None
     layers: list[Layer] = field(default_factory=list)
     origin: str = ""
+    phenotypes: dict = field(default_factory=lambda: {"cell_types": [], "states": []})
+    clustering: Optional[Clustering] = None
+    measurements: Optional[Measurements] = None
+    brightfield: Optional[np.ndarray] = None        # virtual brightfield RGB (H, W, 3)
+    brightness: float = 1.0
+    project_path: Optional[str] = None
 
     # ── Construction ────────────────────────────────────────────────────────
     @classmethod
@@ -76,33 +152,72 @@ class Dataset:
             raise ValueError(f"the crop is empty or outside the {self.width}x{self.height} image")
         out = Dataset(self.source, self.y0 + y0, self.y0 + y1, self.x0 + x0, self.x0 + x1,
                       pixel_size=self.pixel_size,
-                      origin=f"crop x[{x0}:{x1}] y[{y0}:{y1}] of {self.origin}")
+                      origin=f"crop x[{x0}:{x1}] y[{y0}:{y1}] of {self.origin}",
+                      phenotypes=copy.deepcopy(self.phenotypes))
+
+        def cut(a):
+            return None if a is None else np.ascontiguousarray(a[y0:y1, x0:x1])
+
         for layer in self.layers:
             if layer.kind == "channel":
                 out.layers.append(Layer(layer.name, "channel", channel=layer.channel,
-                                        active=layer.active, origin=layer.origin))
-            elif include_masks and layer.data is not None:
-                out.layers.append(Layer(layer.name, layer.kind,
-                                        data=np.ascontiguousarray(layer.data[y0:y1, x0:x1]),
+                                        active=layer.active, origin=layer.origin,
+                                        color=layer.color, display=dict(layer.display)))
+            elif layer.kind == "derived":
+                out.layers.append(Layer(layer.name, "derived", data=cut(layer.data),
+                                        active=layer.active, origin=f"{layer.origin} (cropped)",
+                                        color=layer.color, display=dict(layer.display)))
+            elif not include_masks:
+                continue
+            elif layer.kind == "region":
+                shifted = {sid: [np.asarray(r, dtype=np.float64) - (x0, y0) for r in rings]
+                           for sid, rings in (layer.rings or {}).items()}
+                out.layers.append(Layer(layer.name, "region", rings=shifted, color=layer.color,
+                                        display=dict(layer.display), origin=layer.origin))
+            elif layer.data is not None:
+                out.layers.append(Layer(layer.name, layer.kind, data=cut(layer.data), aux=cut(layer.aux),
+                                        pos_lut=layer.pos_lut, source_marker=layer.source_marker,
+                                        color=layer.color, display=dict(layer.display),
                                         origin=f"{layer.origin} (cropped)"))
         return out
 
     # ── Layers ──────────────────────────────────────────────────────────────
-    def unique_name(self, base: str) -> str:
+    def unique_name(self, base: str, always_suffix: bool = False) -> str:
+        """As the GUI's ChannelListModel.get_unique_name."""
         names = {layer.name for layer in self.layers}
-        if base not in names:
+        if not always_suffix and base not in names:
             return base
         i = 1
         while f"{base}{i}" in names:
             i += 1
         return f"{base}{i}"
 
+    def layers_of(self, *kinds: str) -> list[Layer]:
+        return [l for l in self.layers if l.kind in kinds]
+
     def read_channel(self, layer: Layer) -> np.ndarray:
-        """The channel's raw values over this dataset's window, as float32."""
+        """An image layer's values over this dataset's window, as float32.
+
+        A source channel is read from the file (this window only); a derived
+        channel is the array it holds.
+        """
+        if layer.kind == "derived" and layer.data is not None:
+            return np.asarray(layer.data).astype(np.float32)
         if layer.kind != "channel" or layer.channel is None:
             raise ValueError(f"{layer.name} is not an image channel")
         raw = self.source.read(layer.channel, slice(self.y0, self.y1), slice(self.x0, self.x1))
         return np.asarray(raw).astype(np.float32)
+
+    def read_raw(self, layer: Layer) -> np.ndarray:
+        """As read_channel, but in the channel's own dtype (for positivity)."""
+        if layer.kind == "derived":
+            return np.asarray(layer.data)
+        return np.asarray(self.source.read(layer.channel, slice(self.y0, self.y1),
+                                           slice(self.x0, self.x1)))
+
+    @property
+    def is_full_image(self) -> bool:
+        return (self.y0, self.x0, self.y1, self.x1) == (0, 0, self.source.height, self.source.width)
 
 
 # ──────────────────────────────────────────────────────────────────────────────

@@ -140,14 +140,8 @@ def restored_limits(entry: dict, ranges: tuple) -> tuple[float, float, float, fl
     return (data_min, data_max, *((v - data_min) / (data_max - data_min) for v in values))
 
 
-def project_io_unique(existing: dict, name: str) -> str:
-    """Return a key based on *name* that is not already present in *existing*."""
-    if name not in existing:
-        return name
-    i = 1
-    while f"{name}_{i}" in existing:
-        i += 1
-    return f"{name}_{i}"
+# Kept importable from here.
+from opal_studio.core.project import unique_key as project_io_unique  # noqa: E402,F401
 
 
 # Kept importable from here: the GUI and tests import them from this module.
@@ -1782,8 +1776,7 @@ class MainWindow(QMainWindow):
 
         Returns (df, metadata) or (None, {}) if no cell label map is found.
         """
-        import pandas as pd
-        from skimage.measure import regionprops_table
+        from opal_studio.core.cell_table import build_cell_dataframe
 
         # Resolve label map: prefer the one used for clustering, else any cell mask
         working_labels = self._cluster_working_labels
@@ -1797,62 +1790,19 @@ class MainWindow(QMainWindow):
         if working_labels is None or working_labels.max() == 0:
             return None, {}
 
-        # Cell IDs, centroids, areas
-        props = regionprops_table(
-            working_labels, properties=("label", "centroid", "area")
-        )
-        cell_ids = props["label"]           # actual label values
-        cx = props["centroid-1"]            # column → x
-        cy = props["centroid-0"]            # row    → y
-        areas = props["area"]
-
         pixel_size = self._ops_panel.get_pixel_size()
 
-        data: dict = {
-            "cell_id": cell_ids.astype(np.int32),
-            "x_px":    cx.astype(np.float32),
-            "y_px":    cy.astype(np.float32),
-            "area_px": areas.astype(np.int32),
-        }
-        if pixel_size > 0:
-            data["x_um"]     = (cx    * pixel_size     ).astype(np.float32)
-            data["y_um"]     = (cy    * pixel_size     ).astype(np.float32)
-            data["area_um2"] = (areas * pixel_size ** 2).astype(np.float32)
-
-        df = pd.DataFrame(data)
-
-        # Cluster assignments
+        cluster_names = None
         if self._cluster_cell_ids is not None and self._cluster_labels_arr is not None:
-            max_label = int(working_labels.max())
-            id_to_cluster = np.full(max_label + 1, -1, dtype=np.int32)
-            for j, cid in enumerate(self._cluster_cell_ids):
-                if cid <= max_label:
-                    id_to_cluster[cid] = self._cluster_labels_arr[j]
-            cluster_ids = id_to_cluster[cell_ids]
-            df["cluster_id"] = cluster_ids
-            names_map = self._clustering_heatmap_tab.get_cluster_names()
-            df["cluster_name"] = pd.Categorical([
-                names_map.get(int(c), f"Cluster {c}") if c >= 0 else "Noise"
-                for c in cluster_ids
-            ])
+            cluster_names = self._clustering_heatmap_tab.get_cluster_names()
 
-        # Phenotypes from type-mask channels
-        type_masks: list[tuple[str, np.ndarray]] = []
+        type_masks = []
         for i in range(self._channel_model.rowCount()):
             ch = self._channel_model.channel(i)
             if ch.is_type_mask and ch.mask_data is not None:
                 type_masks.append((ch.name, ch.mask_data))
-        if type_masks:
-            cell_phenotype: dict[int, str] = {}
-            for type_name, type_data in type_masks:
-                region_ids = np.unique(working_labels[type_data > 0])
-                for cid in region_ids[region_ids > 0]:
-                    cell_phenotype[int(cid)] = type_name
-            df["phenotype"] = pd.Categorical([
-                cell_phenotype.get(int(c), "Unknown") for c in cell_ids
-            ])
 
-        # Per-marker means and positivity, interleaved per marker
+        # Per-marker means and positivity, in channel order
         thresh_tab = self._ops_panel._thresh_tab
         pos_luts: dict[str, np.ndarray] = {}
         for i in range(self._channel_model.rowCount()):
@@ -1861,7 +1811,7 @@ class MainWindow(QMainWindow):
                 key = ch.source_marker if ch.source_marker else ch.name
                 pos_luts[key] = ch.pos_lut
 
-        marker_names: list[str] = []
+        markers = []
         for i in range(self._channel_model.rowCount()):
             ch = self._channel_model.channel(i)
             if ch.is_mask or ch.is_cell_mask or ch.is_type_mask or getattr(ch, "is_region", False):
@@ -1870,15 +1820,9 @@ class MainWindow(QMainWindow):
             has_pos  = ch.name in pos_luts
             if not has_mean and not has_pos:
                 continue
-            marker_names.append(ch.name)
-            if has_mean:
-                lut = thresh_tab._cell_means[i]
-                safe = np.clip(cell_ids, 0, len(lut) - 1)
-                df[f"{ch.name}_mean"] = lut[safe].astype(np.float32)
-            if has_pos:
-                lut = pos_luts[ch.name]
-                safe = np.clip(cell_ids, 0, len(lut) - 1)
-                df[f"{ch.name}_positive"] = (lut[safe] == 2)
+            markers.append((ch.name,
+                            thresh_tab._cell_means[i] if has_mean else None,
+                            pos_luts[ch.name] if has_pos else None))
 
         thresholds: dict[str, float] = {}
         for k, v in thresh_tab._thresholds.items():
@@ -1887,13 +1831,11 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-        metadata = {
-            "pixel_size_um": float(pixel_size),
-            "n_cells": len(cell_ids),
-            "marker_names": marker_names,
-            "thresholds": thresholds,
-        }
-        return df, metadata
+        return build_cell_dataframe(
+            working_labels, pixel_size,
+            cluster_cell_ids=self._cluster_cell_ids, cluster_labels=self._cluster_labels_arr,
+            cluster_names=cluster_names, type_masks=type_masks, markers=markers,
+            thresholds=thresholds)
 
     def _on_export_cells(self):
         df, metadata = self._build_cell_export_dataframe()
@@ -1925,61 +1867,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Export Error", f"Could not export cell data: {e}")
 
     def _build_cells_anndata(self, df, metadata: dict, region_name: str | None = None):
-        """Build a per-cell AnnData from the export DataFrame.
-
-        When *region_name* is given, the table is linked to that labels element
-        via SpatialData's ``uns['spatialdata_attrs']`` so a SpatialData reader
-        can associate each row with its cell in the label map.
-        """
-        import anndata as ad
-        import pandas as pd
-        import datetime
-
-        marker_names = metadata.get("marker_names", [])
-        pixel_size   = metadata.get("pixel_size_um", 1.0)
-
-        mean_cols = [f"{m}_mean" for m in marker_names if f"{m}_mean" in df.columns]
-        var_names = [c[:-5] for c in mean_cols]
-        X = df[mean_cols].values.astype(np.float32) if mean_cols else np.zeros((len(df), 0), dtype=np.float32)
-
-        obs_keys = ["cell_id", "x_px", "y_px", "area_px"]
-        for k in ("x_um", "y_um", "area_um2", "phenotype", "cluster_id", "cluster_name"):
-            if k in df.columns:
-                obs_keys.append(k)
-        obs = df[obs_keys].copy()
-        obs.index = obs["cell_id"].astype(str)
-        # The index must not share a name with a column (the AnnData zarr writer
-        # rejects that), so clear it; the integer cell_id stays as a column.
-        obs.index.name = None
-
-        var = pd.DataFrame(index=pd.Index(var_names, name="marker"))
-
-        adata = ad.AnnData(X=X, obs=obs, var=var)
-
-        if mean_cols:
-            adata.layers["intensity"] = X
-        pos_cols = [f"{m}_positive" for m in var_names if f"{m}_positive" in df.columns]
-        if pos_cols and len(pos_cols) == len(var_names):
-            adata.layers["positive"] = df[pos_cols].values.astype(bool)
-
-        xy_cols = ("x_um", "y_um") if "x_um" in df.columns else ("x_px", "y_px")
-        adata.obsm["spatial"] = df[list(xy_cols)].values.astype(np.float32)
-
-        adata.uns["opal_studio"] = {
-            "pixel_size_um": pixel_size,
-            "thresholds":    metadata.get("thresholds", {}),
-            "export_date":   datetime.datetime.now().isoformat(),
-        }
-
-        if region_name is not None:
-            adata.obs["region"] = pd.Categorical([region_name] * len(adata))
-            adata.uns["spatialdata_attrs"] = {
-                "region": region_name,
-                "region_key": "region",
-                "instance_key": "cell_id",
-            }
-
-        return adata
+        """Build a per-cell AnnData from the export DataFrame (see core.cell_table)."""
+        from opal_studio.core.cell_table import build_cells_anndata
+        return build_cells_anndata(df, metadata, region_name)
 
     def _save_cells_h5ad(self, path: str, df, metadata: dict):
         if not path.lower().endswith(".h5ad"):
@@ -2092,6 +1982,7 @@ class MainWindow(QMainWindow):
     def _save_project(self, path: str) -> int:
         """Assemble a ProjectDocument from the current session and write it."""
         from opal_studio import project_io
+        from opal_studio.core import project as core_project
 
         store_path = Path(path)
         doc = project_io.ProjectDocument()
@@ -2114,74 +2005,14 @@ class MainWindow(QMainWindow):
         )
 
         # ── Walk channels: build display state + collect element arrays ─────
-        channel_entries: list[dict] = []
-        derived_arrays: list[np.ndarray] = []
-        derived_labels: list[str] = []
-        first_cell_mask_key: str | None = None
-        # Every positivity layer shares the label map of the mask it was made
-        # from, so each map is written once and the layers refer to it.
-        saved_maps: dict[int, str] = {}     # id(label map) -> its key in doc.labels
-        layer_keys: dict[str, bool] = {}    # names the per-layer aux arrays
-
-        for i in range(self._channel_model.rowCount()):
-            ch = self._channel_model.channel(i)
-            entry = self._channel_display_entry(ch)
-
-            if getattr(ch, "is_region", False):
-                entry["kind"] = "region"
-                if ch.contour_data:
-                    key = project_io_unique(doc.shapes, ch.name)
-                    doc.shapes[key] = {str(sid): self._qpoly_to_rings(data)
-                                       for sid, data in ch.contour_data.items()}
-                    entry["data_ref"] = ["regions", key]
-            elif ch.is_type_mask or ch.is_cell_mask or ch.is_mask:
-                entry["kind"] = ("type_mask" if ch.is_type_mask else
-                                 "cell_mask" if ch.is_cell_mask else "mask")
-                if ch.mask_data is not None:
-                    key = saved_maps.get(id(ch.mask_data))
-                    if key is None:
-                        key = project_io_unique(doc.labels, ch.name)
-                        doc.labels[key] = np.asarray(ch.mask_data)
-                        saved_maps[id(ch.mask_data)] = key
-                    entry["data_ref"] = ["labels", key]
-                    if ch.is_cell_mask and first_cell_mask_key is None:
-                        first_cell_mask_key = key
-                    # Named after the layer, not the label map, which several
-                    # layers can share.
-                    layer = project_io_unique(layer_keys, ch.name)
-                    layer_keys[layer] = True
-                    if ch.is_cell_mask and ch.pos_lut is not None:
-                        entry["pos_lut_key"] = f"pos_lut__{layer}"
-                        doc.aux[entry["pos_lut_key"]] = np.asarray(ch.pos_lut)
-                        entry["has_pos_lut"] = True
-                    if ch.processed_data is not None:
-                        entry["aux_key"] = f"auxlabels__{layer}"
-                        doc.aux[entry["aux_key"]] = np.asarray(ch.processed_data)
-                        entry["has_aux"] = True
-            elif ch.is_processed and ch.processed_data is not None:
-                entry["kind"] = "derived"
-                entry["data_ref"] = ["derived", len(derived_arrays)]
-                derived_arrays.append(np.asarray(ch.processed_data))
-                derived_labels.append(ch.name)
-            else:
-                entry["kind"] = "original"
-                entry["data_ref"] = None
-
-            channel_entries.append(entry)
-
-        if derived_arrays:
-            doc.images["derived"] = {
-                "data": np.stack(derived_arrays, axis=0),
-                "channel_labels": derived_labels,
-            }
+        channels = [self._channel_model.channel(i) for i in range(self._channel_model.rowCount())]
+        channel_entries, first_cell_mask_key = core_project.add_channels(
+            doc, channels, self._channel_display_entry,
+            lambda ch: ({str(sid): self._qpoly_to_rings(data)
+                         for sid, data in ch.contour_data.items()} if ch.contour_data else {}))
 
         # ── Brightfield (separate image element, not a marker channel) ──────
-        bf = getattr(self, "_brightfield_rgb", None)
-        if bf is not None:
-            doc.images["brightfield"] = {
-                "data": np.transpose(np.asarray(bf), (2, 0, 1)),  # (H,W,3)->(3,H,W)
-                "channel_labels": ["R", "G", "B"],
-            }
+        core_project.add_brightfield(doc, getattr(self, "_brightfield_rgb", None))
 
         # ── Per-cell table (linked to the first cell mask) ──────────────────
         try:
@@ -2194,38 +2025,28 @@ class MainWindow(QMainWindow):
             import traceback; traceback.print_exc()
 
         # ── Clustering / analysis session state ─────────────────────────────
-        clustering: dict = {}
-        if self._cluster_cell_ids is not None and self._cluster_labels_arr is not None:
-            doc.aux["cluster_cell_ids"] = np.asarray(self._cluster_cell_ids)
-            doc.aux["cluster_labels"] = np.asarray(self._cluster_labels_arr)
-            if self._cluster_working_labels is not None:
-                doc.aux["cluster_working_labels"] = np.asarray(self._cluster_working_labels)
-                clustering["working_labels_key"] = "cluster_working_labels"
-            names = self._clustering_heatmap_tab.get_cluster_names()
-            clustering["names"] = {str(k): v for k, v in names.items()}
-
-        heatmap_data = getattr(self._clustering_heatmap_tab, "_heatmap_data", None)
-        if heatmap_data is not None:
-            doc.aux["heatmap_data"] = np.asarray(heatmap_data)
-            clustering["heatmap"] = {
-                "cluster_ids": [int(c) for c in
-                                getattr(self._clustering_heatmap_tab, "_cluster_ids", [])],
-                "channel_names": list(
-                    getattr(self._clustering_heatmap_tab, "_channel_names", [])),
-            }
+        heatmap_tab = self._clustering_heatmap_tab
+        heatmap_data = getattr(heatmap_tab, "_heatmap_data", None)
+        clustering = core_project.add_clustering(
+            doc,
+            cell_ids=self._cluster_cell_ids, cluster_labels=self._cluster_labels_arr,
+            working_labels=self._cluster_working_labels,
+            names=heatmap_tab.get_cluster_names,
+            heatmap=(heatmap_data, getattr(heatmap_tab, "_cluster_ids", []),
+                     getattr(heatmap_tab, "_channel_names", []))
+            if heatmap_data is not None else None)
 
         # ── Session block ───────────────────────────────────────────────────
-        doc.session = {
-            "pixel_size": float(self._ops_panel.get_pixel_size()),
-            "brightness": float(self._channel_model.brightness),
-            "channels": channel_entries,
-            "clustering": clustering,
-            "phenotyping": self._phenotyping_tab.export_state(),
-        }
+        doc.session = core_project.make_session(
+            pixel_size=float(self._ops_panel.get_pixel_size()),
+            brightness=float(self._channel_model.brightness),
+            channels=channel_entries,
+            clustering=clustering,
+            phenotyping=self._phenotyping_tab.export_state(),
+        )
 
         project_io.save_project(store_path, doc)
-        return (len(doc.images) + len(doc.labels) + len(doc.shapes)
-                + (1 if doc.table is not None else 0))
+        return core_project.element_count(doc)
 
     def _on_open_project(self):
         path = QFileDialog.getExistingDirectory(self, "Open Project (.zarr)", "")
@@ -2275,7 +2096,6 @@ class MainWindow(QMainWindow):
             return
 
         # ── Rebuild channels from saved display state + element arrays ──────
-        derived = doc.images.get("derived", {}).get("data")
         # Display ranges are derived from the data, not chosen by the user (the
         # limits slider stores range_min/range_max), so they are recomputed rather
         # than trusting the saved ones — projects saved before the percentile
@@ -2290,10 +2110,10 @@ class MainWindow(QMainWindow):
             self._status.showMessage("Computing channel display ranges…")
             QApplication.processEvents()
             image_ranges = self._channel_display_ranges(img, wanted)
+        from opal_studio.core.project import channel_specs
         channels: list = []
-        for entry in doc.session.get("channels", []):
-            kind = entry.get("kind", "original")
-            ref_ = entry.get("data_ref")
+        for spec in channel_specs(doc):
+            entry, kind = spec["entry"], spec["kind"]
             common = dict(
                 name=entry.get("name", ""),
                 color=QColor(*entry.get("color", [255, 255, 255])),
@@ -2314,29 +2134,23 @@ class MainWindow(QMainWindow):
             limit_keys = ("data_min", "data_max", "range_min", "range_max")
             if kind == "original" and common["index"] in image_ranges:
                 common.update(zip(limit_keys, restored_limits(entry, image_ranges[common["index"]])))
-            if kind == "derived" and derived is not None and ref_:
+            if "processed_data" in spec:                    # derived channel
                 common["is_processed"] = True
-                common["processed_data"] = derived[int(ref_[1])]
+                common["processed_data"] = spec["processed_data"]
                 common.update(zip(limit_keys, restored_limits(entry, display_range(common["processed_data"]))))
-            elif kind in ("cell_mask", "mask", "type_mask") and ref_:
-                key = ref_[1]
-                mask = doc.labels.get(key)
-                if mask is None:
-                    continue
-                common["mask_data"] = np.asarray(mask)
+            elif "mask_data" in spec:                        # mask, cell mask or type mask
+                common["mask_data"] = spec["mask_data"]
                 # Outlines are built when first shown (see _ensure_contours below).
                 common["is_cell_mask"] = (kind == "cell_mask")
                 common["is_type_mask"] = (kind == "type_mask")
                 common["is_mask"] = (kind == "mask")
-                # Projects before schema 3 name these after the label map key.
                 if entry.get("has_pos_lut"):
-                    common["pos_lut"] = doc.aux.get(entry.get("pos_lut_key", f"pos_lut__{key}"))
+                    common["pos_lut"] = spec["pos_lut"]
                 if entry.get("has_aux"):
-                    common["processed_data"] = doc.aux.get(entry.get("aux_key", f"auxlabels__{key}"))
-            elif kind == "region" and ref_:
+                    common["processed_data"] = spec["aux"]
+            elif "rings" in spec:                            # region
                 common["is_region"] = True
-                common["contour_data"] = self._rings_to_contour_data(
-                    doc.shapes.get(ref_[1], {}))
+                common["contour_data"] = self._rings_to_contour_data(spec["rings"])
                 # Regions are lightweight vector overlays — always show them on
                 # load regardless of the saved visibility state.
                 common["visible"] = True
