@@ -32,10 +32,11 @@ Versions
 
 Compliance note (table)
 -----------------------
-The cell table is written with ``anndata``; with the pinned ``anndata``/``zarr``
-it serialises in anndata's own (Zarr v2) on-disk encoding nested inside the v3
-store.  Opal reads it back directly; full Zarr-v3 consolidation of the table is
-deferred until the env can ship a v3-capable ``anndata``/``zarr``.
+The cell table is a Zarr-v3 group in anndata's on-disk encoding, as anndata
+(>= 0.11, on zarr 3) and spatialdata write it.  The pinned anndata / zarr
+cannot read or write Zarr v3, so both directions are hand-written here
+(``_write_anndata_v3`` / ``_read_anndata_v3``) from the anndata and Zarr v3
+specifications; ``load_project`` also accepts an older anndata (Zarr v2) table.
 
 Public API
 ----------
@@ -408,8 +409,10 @@ def _aw_array_meta(shape, data_type, fill_value, codecs, attrs) -> dict:
     return {
         "shape": list(shape),
         "data_type": data_type,
+        # One chunk holding everything; chunk sizes must be >= 1 even for an
+        # empty array (Zarr v3 spec).
         "chunk_grid": {"name": "regular",
-                       "configuration": {"chunk_shape": list(shape)}},
+                       "configuration": {"chunk_shape": [max(int(s), 1) for s in shape]}},
         "chunk_key_encoding": {"name": "default",
                                "configuration": {"separator": "/"}},
         "fill_value": fill_value,
@@ -574,6 +577,182 @@ def _write_anndata_v3(cells_dir: Path, adata: Any, table_attrs: dict) -> None:
 
     _aw_write_mapping(cells_dir / "uns", dict(adata.uns))
     _write_null(cells_dir / "raw")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Zarr V3 → AnnData (reader for anndata's on-disk encoding)
+#
+# The pinned anndata / zarr (zarr-python 2) cannot open a Zarr-v3 group, so the
+# table is read here, following the anndata on-disk specification and the Zarr
+# v3 core spec: any table anndata >= 0.11 or spatialdata writes in Zarr v3 (not
+# only ours) reads back, as long as it is not sharded.
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _ar_meta(node_dir: Path) -> dict:
+    return json.loads((node_dir / "zarr.json").read_text(encoding="utf-8"))
+
+
+def _ar_children(node_dir: Path) -> list[Path]:
+    """The child nodes of a v3 group, in name order (as zarr lists them)."""
+    return sorted((p for p in node_dir.iterdir() if (p / "zarr.json").exists()),
+                  key=lambda p: p.name)
+
+
+def _ar_chunk_path(node_dir: Path, meta: dict, idx: tuple) -> Path:
+    enc = meta.get("chunk_key_encoding", {"name": "default"})
+    sep = enc.get("configuration", {}).get("separator", "/" if enc.get("name") == "default" else ".")
+    if enc.get("name") == "v2":
+        key = sep.join(map(str, idx)) if idx else "0"
+    else:
+        key = sep.join(["c", *map(str, idx)])
+    return node_dir.joinpath(*key.split("/"))
+
+
+def _ar_decode_bytes(raw: bytes, codecs: list) -> bytes:
+    """Undo the bytes-to-bytes codecs (compressors, checksums), last first."""
+    for codec in reversed(codecs):
+        name = codec["name"]
+        if name == "zstd":
+            raw = _numcodecs.Zstd().decode(raw)
+        elif name == "gzip":
+            raw = _numcodecs.GZip().decode(raw)
+        elif name == "blosc":
+            raw = _numcodecs.Blosc().decode(raw)
+        elif name == "crc32c":
+            raw = raw[:-4]                         # trailing 4-byte checksum
+        else:
+            raise ValueError(f"unsupported Zarr codec {name!r}")
+    return bytes(raw)
+
+
+def _ar_read_array(node_dir: Path, meta: Optional[dict] = None) -> np.ndarray:
+    """Any (unsharded) Zarr-v3 array: numeric, bool or string, chunked or not."""
+    meta = meta or _ar_meta(node_dir)
+    shape = tuple(meta["shape"])
+    codecs = list(meta["codecs"])
+    if any(c["name"] == "sharding_indexed" for c in codecs):
+        raise ValueError(f"{node_dir.name}: sharded Zarr arrays are not supported")
+    order = None
+    while codecs and codecs[0]["name"] == "transpose":
+        order = codecs.pop(0)["configuration"]["order"]
+    to_bytes, b2b = codecs[0], codecs[1:]
+    is_string = meta["data_type"] == "string" or to_bytes["name"] == "vlen-utf8"
+    if is_string:
+        dtype = np.dtype(object)
+    else:
+        dtype = np.dtype(meta["data_type"])
+        endian = to_bytes.get("configuration", {}).get("endian", "little")
+        dtype = dtype.newbyteorder("<" if endian == "little" else ">")
+    chunk = tuple(meta["chunk_grid"]["configuration"]["chunk_shape"])
+    if order is not None:
+        stored_chunk = tuple(chunk[i] for i in order)
+    else:
+        stored_chunk = chunk
+
+    fill = meta.get("fill_value")
+    out = np.empty(shape, dtype=dtype) if is_string else np.zeros(shape, dtype=dtype)
+    if is_string:
+        out[...] = "" if fill is None else fill
+    elif fill not in (None, 0, False, 0.0):
+        out[...] = fill
+
+    if out.size == 0:
+        return out                                 # (older Opal stores give such arrays chunk size 0)
+    n_chunks = [(shape[d] + chunk[d] - 1) // chunk[d] for d in range(len(shape))]
+    for idx in itertools.product(*[range(n) for n in n_chunks]):
+        path = _ar_chunk_path(node_dir, meta, idx)
+        if not path.exists():
+            continue                               # missing chunk = fill_value
+        raw = _ar_decode_bytes(path.read_bytes(), b2b)
+        if is_string:
+            vals = _numcodecs.VLenUTF8().decode(raw)
+        else:
+            vals = np.frombuffer(raw, dtype=dtype)
+        block = np.asarray(vals).reshape(stored_chunk)
+        if order is not None:
+            block = np.transpose(block, np.argsort(order))
+        slices = tuple(slice(idx[d] * chunk[d], min((idx[d] + 1) * chunk[d], shape[d]))
+                       for d in range(len(shape)))
+        out[slices] = block[tuple(slice(0, s.stop - s.start) for s in slices)]
+    if not is_string:
+        out = out.astype(out.dtype.newbyteorder("="), copy=False)
+    return out
+
+
+def _ar_read_elem(node_dir: Path) -> Any:
+    """One anndata element, by its encoding-type."""
+    import pandas as pd
+    meta = _ar_meta(node_dir)
+    attrs = meta.get("attributes", {})
+    et = attrs.get("encoding-type")
+    if meta.get("node_type") == "array":
+        if et == "null":
+            return None
+        arr = _ar_read_array(node_dir, meta)
+        if et in ("string", "numeric-scalar") or arr.ndim == 0:
+            value = arr.reshape(()).item() if arr.dtype != object else arr.reshape(())[()]
+            return str(value) if et == "string" else value
+        return arr                                 # "array", "string-array"
+    if et == "dataframe":
+        index_key = attrs.get("_index", "_index")
+        index = _ar_read_elem(node_dir / index_key)
+        columns = attrs.get("column-order", [])
+        data = {c: _ar_read_elem(node_dir / c) for c in columns}
+        df = pd.DataFrame(data, index=pd.Index(index, name=None if index_key == "_index" else index_key),
+                          columns=columns)
+        return df
+    if et == "categorical":
+        codes = _ar_read_array(node_dir / "codes")
+        categories = _ar_read_elem(node_dir / "categories")
+        return pd.Categorical.from_codes(codes, categories, ordered=bool(attrs.get("ordered", False)))
+    if et in ("nullable-integer", "nullable-boolean", "nullable-string-array"):
+        values = _ar_read_array(node_dir / "values")
+        mask = _ar_read_array(node_dir / "mask").astype(bool)
+        if et == "nullable-integer":
+            return pd.arrays.IntegerArray(values, mask)
+        if et == "nullable-boolean":
+            return pd.arrays.BooleanArray(values.astype(bool), mask)
+        out = pd.array(values.astype(object), dtype="string")
+        out[mask] = pd.NA
+        return out
+    if et in ("csr_matrix", "csc_matrix"):
+        import scipy.sparse as sp
+        parts = (_ar_read_array(node_dir / "data"), _ar_read_array(node_dir / "indices"),
+                 _ar_read_array(node_dir / "indptr"))
+        cls = sp.csr_matrix if et == "csr_matrix" else sp.csc_matrix
+        return cls(parts, shape=tuple(attrs["shape"]))
+    if et in ("dict", None, "anndata"):
+        return {child.name: _ar_read_elem(child) for child in _ar_children(node_dir)}
+    raise ValueError(f"{node_dir.name}: unsupported anndata encoding {et!r}")
+
+
+def _read_anndata_v3(table_dir: Path):
+    """An AnnData from a Zarr-v3 group in anndata's encoding (e.g. tables/cells)."""
+    import anndata as ad
+    attrs = _ar_meta(table_dir).get("attributes", {})
+    if attrs.get("encoding-type") != "anndata":
+        raise ValueError(f"{table_dir} is not an anndata group")
+
+    def part(name, default=None):
+        node = table_dir / name
+        return _ar_read_elem(node) if (node / "zarr.json").exists() else default
+
+    obs, var = part("obs"), part("var")
+    adata = ad.AnnData(
+        X=part("X"), obs=obs, var=var,
+        obsm=part("obsm", {}) or None, varm=part("varm", {}) or None,
+        obsp=part("obsp", {}) or None, varp=part("varp", {}) or None,
+        layers=part("layers", {}) or None, uns=part("uns", {}) or {},
+    )
+    return adata
+
+
+def _read_table(table_dir: Path):
+    """The cell table of a project, Zarr v3 (current) or v2 (anndata's own)."""
+    if (table_dir / "zarr.json").exists():
+        return _read_anndata_v3(table_dir)
+    import anndata as ad
+    return ad.read_zarr(table_dir)
 
 
 def _build_consolidated(store_path: Path) -> dict:
@@ -786,9 +965,12 @@ def load_project(store_path: str | Path) -> ProjectDocument:
     table_dir = store_path / "tables" / "cells"
     if table_dir.is_dir():
         try:
-            import anndata as ad
-            doc.table = ad.read_zarr(table_dir)
+            doc.table = _read_table(table_dir)
         except Exception:
+            # The rest of the project is still usable; say why the table is not.
+            import logging
+            logging.getLogger(__name__).warning(
+                "could not read the cell table of %s", store_path, exc_info=True)
             doc.table = None
 
     return doc
