@@ -19,7 +19,7 @@ OUT = ROOT / "MCP_TOOLS.md"
 ORDER = ["open_data", "list_layers", "crop", "set_options", "close_dataset", "save_project",
          "preprocess", "make_brightfield", "list_models", "download_models", "segment", "mask_op",
          "add_region", "edit_layers", "measure", "positivity", "set_thresholds", "phenotypes",
-         "identify_cells", "cluster", "import_file", "export", "summarize", "job"]
+         "identify_cells", "cluster", "import_file", "export", "summarize", "render", "job"]
 
 
 def _type(schema: dict) -> str:

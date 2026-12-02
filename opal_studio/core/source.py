@@ -72,6 +72,10 @@ class ImageDataSource:
         info = self._img.levels[level]
         return tuple(int(v) for v in _get_yx(info.shape, self._img.axes, self._img.is_rgb))
 
+    def level_downsample(self, level: int) -> float:
+        """How many full-resolution pixels one pixel of *level* spans."""
+        return float(self._img.levels[level].downsample)
+
     def read(self, channel: int, ys: slice, xs: slice, level: int = 0) -> np.ndarray:
         """Read only the window, from the file's chunked store.
 
@@ -100,17 +104,20 @@ class ImageDataSource:
                 pass
         return np.asarray(get_tile(img, level, channel, ys, xs))
 
-    def read_rgb(self, ys: slice, xs: slice) -> np.ndarray:
-        """A window of a brightfield RGB scan at full resolution, (h, w, 3).
+    def read_rgb(self, ys: slice, xs: slice, level: int = 0) -> np.ndarray:
+        """A window of a brightfield RGB scan, (h, w, 3), at full resolution or
+        at pyramid *level* (the window in that level's pixels).
 
         Only the chunks under the window are read (see read). Values as the
-        GUI's get_tile(img, 0, None, ...) returns them.
+        GUI's get_tile(img, level, None, ...) returns them.
         """
         from opal_studio.image_loader import ZarrV3Array, _slice_array, get_tile
         if not self.is_rgb:
             raise ValueError("not a brightfield RGB scan")
         img = self._img
-        info = img.levels[0]
+        if not 0 <= level < len(img.levels):
+            raise IndexError(f"level {level} out of range: the image has {len(img.levels)}")
+        info = img.levels[level]
         rgb = None
         if info._cache is not None:
             rgb = _slice_array(info._cache, img.axes, True, None, ys, xs)
@@ -120,7 +127,7 @@ class ImageDataSource:
             except Exception:
                 rgb = None
         if rgb is None:
-            rgb = get_tile(img, 0, None, ys, xs)
+            rgb = get_tile(img, level, None, ys, xs)
         rgb = np.asarray(rgb)
         if rgb.ndim == 2:
             rgb = np.repeat(rgb[..., None], 3, axis=-1)
@@ -162,7 +169,19 @@ class ArraySource:
         self.pixel_size = pixel_size
         self.is_rgb = False
 
-    def read(self, channel: int, ys: slice, xs: slice) -> np.ndarray:
+    n_levels = 1
+
+    def level_shape(self, level: int) -> tuple[int, int]:
+        if level != 0:
+            raise IndexError("an in-memory image has one level")
+        return self.height, self.width
+
+    def level_downsample(self, level: int) -> float:
+        return 1.0
+
+    def read(self, channel: int, ys: slice, xs: slice, level: int = 0) -> np.ndarray:
+        if level != 0:
+            raise IndexError("an in-memory image has one level")
         return self._data[channel, ys, xs]
 
     def close(self) -> None:

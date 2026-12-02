@@ -12,6 +12,8 @@ Typical chain: open_data (an image or a saved project) -> crop (optional) ->
 preprocess (optional) -> segment -> mask_op (e.g. expand nuclei to cells) ->
 positivity (per-marker calls on the cell mask) -> phenotypes + identify_cells
 (cell types) and/or cluster -> summarize / export / save_project (opens in the GUI).
+Look at the data with render: an overview of the whole dataset first, then zoom in
+with a box read off its tick labels to check segmentation, positivity and types.
 Long operations run as jobs: if a tool replies with a job ID, poll it with
 job(id=..., action='wait'). Close datasets you no longer need with close_dataset.
 
@@ -40,6 +42,7 @@ job(id=..., action='wait'). Close datasets you no longer need with close_dataset
 - [`import_file`](#import_file)
 - [`export`](#export)
 - [`summarize`](#summarize)
+- [`render`](#render)
 - [`job`](#job)
 
 ## open_data
@@ -426,6 +429,38 @@ name. Text only, no arrays.
 | --- | --- | --- | --- |
 | `dataset` | string (optional) | `None` | Dataset ID such as 'D1'. Omit to use the most recently opened dataset. |
 | `layers` | list of string (optional) | `None` | Layers to summarise (IDs or names). Default: every mask, positivity layer, cell type and region. Naming a channel gives its intensity statistics (reads its pixels). |
+
+## render
+
+Look at the data: an image of channels with masks, positivity, cell types or
+regions drawn on top, as the GUI shows them, plus the numbers behind it.
+
+Pixels come from a stored pyramid level, never interpolated; the most detailed
+level that fits `size` is used. If none fits (e.g. no pyramid), the coarsest
+level is block-averaged and the reply says RESAMPLED: an overview, not for
+judging cells. Small crops are enlarged by whole-pixel replication. Tick labels
+are dataset pixel coordinates: zoom in by passing a box read off them.
+
+The reply lists, per channel, the limits used and the crop's and the whole
+image's min / median / 99th percentile / max, and says when a crop looks
+empty. Start with an overview of the whole dataset, then zoom in; use panels
+to judge single markers and adjust limits between calls.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `channels` | list of string (optional) | `None` | Image channels to show (IDs, names or a unique part of a name). Omit for a brightfield scan to see the RGB scan itself. |
+| `mode` | `panels` \\| `composite` | `'panels'` | 'panels': each channel in grey in its own panel, same area, own limits (up to 6); usually the clearest. 'composite': channels added in colour, as the GUI shows them. |
+| `box` | list of number (optional) | `None` | [x, y, width, height] in dataset pixels (the tick labels of an earlier image). Omit for the whole dataset. |
+| `region` | string (optional) | `None` | Instead of box: the bounding box of this region layer. |
+| `overlays` | list of string (optional) | `None` | Layers drawn on top: masks (each object its GUI colour), positivity layers (positive green, negative red), cell types (their colour), regions. |
+| `style` | `outline` \\| `fill` | `'outline'` | Overlays as outlines (traced at full resolution) or filled. Objects too small to outline at the chosen scale are filled, and the reply says so. |
+| `limits` | object (optional) | `None` | Display limits per channel name, or 'default' for all: [low, high], each an intensity value or a percentile such as '95%'. Omitted: the project's saved limits, else the GUI's 1% to 99.9% of the whole image. |
+| `basis` | `image` \\| `crop` | `'image'` | What percentile limits are taken over: the whole image (same brightness in every crop; an empty crop looks empty) or this crop (stretched to its own contrast). |
+| `colors` | object (optional) | `None` | composite: colour per channel name (red, green, blue, cyan, magenta, yellow, white, orange, grey or #rrggbb). Default: the channel's own colour. |
+| `size` | integer | `1024` | Longest side of the image in pixels; picks the pyramid level. |
+| `level` | integer (optional) | `None` | Force a pyramid level (0 = full resolution). Default: the most detailed level that fits size. |
+| `brightness` | number | `1.0` | composite: overall brightness, as the GUI's slider. |
+| `dataset` | string (optional) | `None` | Dataset ID such as 'D1'. Omit to use the most recently opened dataset. |
 
 ## job
 

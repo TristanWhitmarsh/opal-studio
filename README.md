@@ -503,6 +503,7 @@ move between the two at any point.
 | Cell types | `phenotypes` (the phenotype table, CSV in/out), `identify_cells` (gating or from clusters), `cluster` (k-means, PhenoGraph, … with optional t-SNE/UMAP) |
 | Files | `import_file`, `export` (the File menu's formats, plus the cell table as Parquet/AnnData) |
 | Results | `summarize` (counts, sizes, intensities, cells per type) |
+| Viewing | `render` (images of channels with masks, positivity, cell types and regions drawn on top, at a stored pyramid level, for the agent to look at; with the numbers behind them) |
 | Jobs | `job` (status, wait, cancel): long operations run as background jobs |
 
 Every tool, parameter and default is listed in [MCP_TOOLS.md](MCP_TOOLS.md) (generated

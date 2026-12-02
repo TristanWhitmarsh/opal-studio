@@ -17,6 +17,8 @@ Typical chain: open_data (an image or a saved project) -> crop (optional) ->
 preprocess (optional) -> segment -> mask_op (e.g. expand nuclei to cells) ->
 positivity (per-marker calls on the cell mask) -> phenotypes + identify_cells
 (cell types) and/or cluster -> summarize / export / save_project (opens in the GUI).
+Look at the data with render: an overview of the whole dataset first, then zoom in
+with a box read off its tick labels to check segmentation, positivity and types.
 Long operations run as jobs: if a tool replies with a job ID, poll it with
 job(id=..., action='wait'). Close datasets you no longer need with close_dataset.
 """
