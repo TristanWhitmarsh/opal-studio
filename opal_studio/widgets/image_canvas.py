@@ -286,8 +286,13 @@ class ImageCanvas(QWidget):
             self._loading_active = active
             self.loadingChanged.emit(active)
 
-    def set_image(self, img: ImageData, load_overview: bool = True):
-        """Load a new image, clear caches, and fit it to the window."""
+    def set_image(self, img: ImageData, load_overview: bool = True, keep_view: bool = False):
+        """Load a new image, clear caches, and fit it to the window.
+
+        keep_view: keep the current zoom and position (e.g. stepping through the
+        slices of a collection), unless that view would miss the new image.
+        """
+        previous_view = QRectF(self._viewport) if self._img is not None else QRectF()
         self._img = img
         self._tile_cache.clear()
         # Fresh layer cache — the old one may still be read by an in-flight
@@ -308,8 +313,12 @@ class ImageCanvas(QWidget):
 
         axes = img.axes
         h, w = _get_yx(img.base_shape, axes, img.is_rgb)
-        self._viewport = QRectF(0, 0, w, h)
-        self._fit_viewport()
+        if (keep_view and previous_view.width() > 0 and previous_view.height() > 0
+                and previous_view.intersects(QRectF(0, 0, w, h))):
+            self._viewport = previous_view
+        else:
+            self._viewport = QRectF(0, 0, w, h)
+            self._fit_viewport()
         if load_overview:
             self._load_overview()
         else:

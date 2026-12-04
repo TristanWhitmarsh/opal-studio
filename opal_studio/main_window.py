@@ -632,7 +632,7 @@ class MainWindow(QMainWindow):
                     ))
 
             self._channel_model.set_channels(channels)
-            self._canvas.set_image(img, load_overview=False)
+            self._canvas.set_image(img, load_overview=False, keep_view=True)
             self._ops_panel.reset()
             self._phenotyping_tab.clear()
             self._clustering_heatmap_tab.clear()
