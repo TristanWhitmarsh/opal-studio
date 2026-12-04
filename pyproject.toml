@@ -62,6 +62,7 @@ dependencies = [
     "instanseg-torch==0.1.1",
     "torchvf==0.1.4",
     "scipy==1.13.1",
+    "numba==0.60.0",        # pixel-edge contour tracing (contours.py)
     "scikit-learn==1.6.1",
     # Clustering / phenotyping / cell-table stack (imported directly by
     # clustering.py, dimensionality_reduction.py, project_io.py, main_window.py)

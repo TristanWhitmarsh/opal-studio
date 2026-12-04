@@ -1140,7 +1140,7 @@ class MainWindow(QMainWindow):
 
         try:
             import json
-            import cv2
+            from skimage.draw import polygon as draw_polygon
             from PySide6.QtGui import QPolygonF
             from opal_studio.image_loader import _get_yx
 
@@ -1183,13 +1183,12 @@ class MainWindow(QMainWindow):
                 for ring_coords in rings:
                     if len(ring_coords) < 3:
                         continue
-                    # Coordinates are stored at pixel-centres (+0.5 offset from _get_contour_data).
-                    # Subtract 0.5 before rounding so each centre maps back to its origin pixel.
-                    pts_np = np.array([[c[0] - 0.5, c[1] - 0.5] for c in ring_coords], dtype=np.float64)
-                    pts_np = np.round(pts_np).astype(np.int32)
-                    pts_np[:, 0] = np.clip(pts_np[:, 0], 0, w - 1)
-                    pts_np[:, 1] = np.clip(pts_np[:, 1], 0, h - 1)
-                    cv2.fillPoly(labels, [pts_np], label_id)
+                    # Coordinates are pixel corners (as in QuPath and our export), so
+                    # pixel (r, c) has its centre at (c + 0.5, r + 0.5): fill the
+                    # pixels whose centre lies inside the ring.
+                    pts_np = np.asarray(ring_coords, dtype=np.float64)[:, :2] - 0.5
+                    rr, cc = draw_polygon(pts_np[:, 1], pts_np[:, 0], shape=(h, w))
+                    labels[rr, cc] = label_id
 
                     points = [QPointF(c[0], c[1]) for c in ring_coords]
                     # Ensure closed ring in QPolygonF (consistent with _get_contour_data)
@@ -4630,42 +4629,10 @@ class MainWindow(QMainWindow):
             self._status.clearMessage()
 
     def _get_contour_data(self, labels: np.ndarray) -> dict:
-        """Generate vector contours from a label image (Pre-cached as QPolygonF)."""
+        """Vector outlines of every label, traced along the pixel edges (see contours.py)."""
         try:
-            import cv2
-            objs = find_objects(labels)
-            contour_data = {}
-            
-            for i, loc in enumerate(objs):
-                if loc is None: continue
-                label_id = i + 1
-                
-                crop = labels[loc]
-                binary_crop = (crop == label_id).astype(np.uint8)
-                
-                # Use OpenCV for much faster contour finding
-                cnts, _ = cv2.findContours(binary_crop, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                if not cnts: continue
-                
-                polygons = []
-                offset = (loc[1].start + 0.5, loc[0].start + 0.5)   # (x, y)
-                for c in cnts:
-                    if len(c) < 3: continue
-                    # Offset back to original image space. Building the polygon
-                    # from one list is ~10x faster than appending point by point.
-                    pts = (c.reshape(-1, 2) + offset).tolist()
-                    qpoly = QPolygonF([QPointF(x, y) for x, y in pts])
-                    # Close the polygon
-                    qpoly.append(qpoly.at(0))
-                    polygons.append(qpoly)
-                
-                if polygons:
-                    contour_data[label_id] = {
-                        "polygons": polygons,
-                        "bbox": [loc[0].start, loc[1].start, loc[0].stop, loc[1].stop] # [y0, x0, y1, x1]
-                    }
-            
-            return contour_data
+            from opal_studio.contours import label_contours
+            return label_contours(labels)
         except Exception as e:
             import traceback; traceback.print_exc()
             print(f"Error generating vector contours: {e}")
