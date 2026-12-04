@@ -293,28 +293,33 @@ class ImageCanvas(QWidget):
         slices of a collection), unless that view would miss the new image.
         """
         previous_view = QRectF(self._viewport) if self._img is not None else QRectF()
+        h, w = _get_yx(img.base_shape, img.axes, img.is_rgb)
+        keep_view = (keep_view and previous_view.width() > 0 and previous_view.height() > 0
+                     and previous_view.intersects(QRectF(0, 0, w, h)))
         self._img = img
         self._tile_cache.clear()
         # Fresh layer cache — the old one may still be read by an in-flight
         # render on the worker thread; that result is discarded by version check.
         self._layer_cache = LayerCache()
-        self._display_image = None
-        self._display_viewport = QRectF()
-        self._display_level_idx = -1
+        if not keep_view:
+            self._display_image = None
+            self._display_viewport = QRectF()
+            self._display_level_idx = -1
+            self._progressive_image = None
+            self._progressive_viewport = QRectF()
+            self._progressive_level_idx = -1
+        # With the view kept, the previous image's frames stay on screen until
+        # the new image's first frame replaces them (no blank flash between
+        # slices); they no longer match any channel version, so the first
+        # frame of the new image drops them.
         self._display_channel_version = -1
-        self._progressive_image = None
-        self._progressive_viewport = QRectF()
-        self._progressive_level_idx = -1
         self._overview = None
         # Keep both counters monotonic across images. A render from the previous
         # slice can then never be accepted for the newly selected slice.
         self._channel_version += 1
         self._pending_seq = self._seq
 
-        axes = img.axes
-        h, w = _get_yx(img.base_shape, axes, img.is_rgb)
-        if (keep_view and previous_view.width() > 0 and previous_view.height() > 0
-                and previous_view.intersects(QRectF(0, 0, w, h))):
+        if keep_view:
             self._viewport = previous_view
         else:
             self._viewport = QRectF(0, 0, w, h)
