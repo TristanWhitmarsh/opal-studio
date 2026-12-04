@@ -498,7 +498,7 @@ def outline_paths(view: View, ds, labels: np.ndarray):
     out = []
     for lid, entry in label_contours(win.astype(np.int32, copy=False)).items():
         for ring in entry["polygons"]:
-            r = np.asarray(ring, dtype=np.float64)      # through the edge pixels' centres
+            r = np.asarray(ring, dtype=np.float64)      # pixel corners: along the pixel edges
             ox, oy = to_out(view, ds, r[:, 0] + wx, r[:, 1] + wy)
             out.append((lid, list(zip(ox.tolist(), oy.tolist()))))
     return out, win

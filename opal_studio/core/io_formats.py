@@ -2,8 +2,9 @@
 virtual brightfield. Qt-free; moved out of MainWindow's import/export handlers so
 the GUI and the MCP server read and write the same files.
 
-Outlines are rings: lists of [x, y] points in image coordinates (pixel centres
-at +0.5), closed (the last point repeats the first).
+Outlines are rings: lists of [x, y] points in image coordinates at pixel
+corners (pixel (row r, col c) spans x in [c, c+1], y in [r, r+1], as in QuPath),
+closed (the last point repeats the first).
 """
 
 from __future__ import annotations
@@ -117,40 +118,21 @@ def type_entries(data, names):
 def label_contours(labels: np.ndarray) -> dict:
     """{label: {"polygons": [ring, ...], "bbox": [y0, x0, y1, x1]}} of a label map.
 
-    Each ring is a closed [[x, y], ...] list at pixel centres (OpenCV external
-    contours, simplified).
+    Each ring is a closed [[x, y], ...] list traced along the pixel edges
+    (opal_studio.contours, the GUI's tracing), at pixel corners.
     """
-    import cv2
-    from scipy.ndimage import find_objects
-    objs = find_objects(labels)
+    from opal_studio.contours import label_rings
+    results, boxes = label_rings(labels)
     contour_data = {}
-
-    for i, loc in enumerate(objs):
-        if loc is None: continue
-        label_id = i + 1
-
-        crop = labels[loc]
-        binary_crop = (crop == label_id).astype(np.uint8)
-
-        # Use OpenCV for much faster contour finding
-        cnts, _ = cv2.findContours(binary_crop, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not cnts: continue
-
-        polygons = []
-        offset = (loc[1].start + 0.5, loc[0].start + 0.5)   # (x, y)
-        for c in cnts:
-            if len(c) < 3: continue
-            # Offset back to original image space.
-            pts = (c.reshape(-1, 2) + offset).tolist()
-            # Close the polygon
-            pts.append(pts[0])
-            polygons.append(pts)
-
-        if polygons:
-            contour_data[label_id] = {
-                "polygons": polygons,
-                "bbox": [loc[0].start, loc[1].start, loc[0].stop, loc[1].stop] # [y0, x0, y1, x1]
-            }
+    for xy, ends, ring_lids in results:
+        starts = np.concatenate(([0], ends[:-1]))
+        for lid, a, b in zip(ring_lids.tolist(), starts.tolist(), ends.tolist()):
+            entry = contour_data.get(lid)
+            if entry is None:
+                r0, c0, r1, c1 = boxes[lid].tolist()
+                entry = contour_data[lid] = {"polygons": [], "bbox": [r0, c0, r1, c1]}
+            # Floats, as the GUI's QPolygonF points (exports are byte-identical).
+            entry["polygons"].append(xy[a:b].astype(np.float64).tolist())
     return contour_data
 
 
@@ -260,7 +242,7 @@ def contours_from_features(features: list, h: int, w: int):
     """(label map, {label: {"rings": [ring, ...], "bbox": [...]}}) from outline
     features: each Polygon / MultiPolygon (outer rings) becomes one label,
     filled at the pixels whose centres it covers."""
-    import cv2
+    from skimage.draw import polygon as draw_polygon
     labels = np.zeros((h, w), dtype=np.int32)
     contour_data = {}
 
@@ -282,13 +264,12 @@ def contours_from_features(features: list, h: int, w: int):
         for ring_coords in rings:
             if len(ring_coords) < 3:
                 continue
-            # Coordinates are stored at pixel-centres (+0.5 offset from the contours).
-            # Subtract 0.5 before rounding so each centre maps back to its origin pixel.
-            pts_np = np.array([[c[0] - 0.5, c[1] - 0.5] for c in ring_coords], dtype=np.float64)
-            pts_np = np.round(pts_np).astype(np.int32)
-            pts_np[:, 0] = np.clip(pts_np[:, 0], 0, w - 1)
-            pts_np[:, 1] = np.clip(pts_np[:, 1], 0, h - 1)
-            cv2.fillPoly(labels, [pts_np], label_id)
+            # Coordinates are pixel corners (as in QuPath and our export), so
+            # pixel (r, c) has its centre at (c + 0.5, r + 0.5): fill the
+            # pixels whose centre lies inside the ring.
+            pts_np = np.asarray(ring_coords, dtype=np.float64)[:, :2] - 0.5
+            rr, cc = draw_polygon(pts_np[:, 1], pts_np[:, 0], shape=(h, w))
+            labels[rr, cc] = label_id
 
             points = [[c[0], c[1]] for c in ring_coords]
             # Ensure closed ring

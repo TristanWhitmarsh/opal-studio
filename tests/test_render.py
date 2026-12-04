@@ -194,11 +194,11 @@ class Views(unittest.TestCase, Fixture):
         paths, _ = R.outline_paths(view, ds, layer.labels())
         (lid, pts), = paths
         xs, ys = zip(*pts)
-        # Pixel centres 20.5..29.5 / 40.5..49.5, shifted by the box, times 8.
-        self.assertAlmostEqual(min(xs), 84.0)
-        self.assertAlmostEqual(max(xs), 156.0)
-        self.assertAlmostEqual(min(ys), 84.0)
-        self.assertAlmostEqual(max(ys), 156.0)
+        # Pixel edges 20..30 / 40..50, shifted by the box, times 8.
+        self.assertAlmostEqual(min(xs), 80.0)
+        self.assertAlmostEqual(max(xs), 160.0)
+        self.assertAlmostEqual(min(ys), 80.0)
+        self.assertAlmostEqual(max(ys), 160.0)
 
 
 @unittest.skipUnless(HAVE_MCP, "needs the mcp extra")

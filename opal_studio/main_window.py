@@ -3266,18 +3266,10 @@ class MainWindow(QMainWindow):
             self._status.clearMessage()
 
     def _get_contour_data(self, labels: np.ndarray) -> dict:
-        """Generate vector contours from a label image (Pre-cached as QPolygonF)."""
+        """Vector outlines of every label, traced along the pixel edges (see contours.py)."""
         try:
-            from opal_studio.core.io_formats import label_contours
-            contour_data = {}
-            for label_id, entry in label_contours(labels).items():
-                # Building the polygon from one list is ~10x faster than
-                # appending point by point.
-                contour_data[label_id] = {
-                    "polygons": [QPolygonF([QPointF(x, y) for x, y in ring]) for ring in entry["polygons"]],
-                    "bbox": entry["bbox"],
-                }
-            return contour_data
+            from opal_studio.contours import label_contours
+            return label_contours(labels)
         except Exception as e:
             import traceback; traceback.print_exc()
             print(f"Error generating vector contours: {e}")
