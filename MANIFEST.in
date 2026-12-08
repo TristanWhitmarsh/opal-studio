@@ -6,6 +6,8 @@ include README.md LICENSE MODELS.md MCP_TOOLS.md requirements.txt
 recursive-include opal_studio *.png *.ico
 # The vendored Matterport Mask R-CNN code's MIT licence.
 include opal_studio/maskrcnn/LICENSE
+# The vendored HoverFast network's BSD-3 licence.
+include opal_studio/hoverfast/LICENSE
 
 # Model weights are downloaded on first use and never shipped (see MODELS.md).
 prune opal_studio/models

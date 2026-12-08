@@ -97,6 +97,8 @@ they are needed:
   caches, from their own sources.
 - **Mask R-CNN** uses nucleAIzer's pretrained models (CC BY 4.0), downloaded from
   [nucleAIzer's Zenodo record](https://zenodo.org/records/6800341).
+- **HoverFast** uses HoverFast's cross-tissue model (BSD-3-Clause, 4 MB), downloaded
+  from [HoverFast's repository](https://github.com/choosehappy/HoverFast).
 
 Downloaded models are stored inside the installed package, in `opal_studio/models/`
 under your environment's `site-packages` — next to the code, so nothing is left
@@ -346,6 +348,7 @@ Open **Segmentation** in the right panel. Choose a region mode, a target mode, a
 | **Cellpose** | nuclei/cyto/cyto2/cyto3 or local model, diameter, cell probability threshold, flow threshold. `nuclei` and local models take one channel; `cyto`, `cyto2` and `cyto3` take a membrane (or cytoplasm) channel and an optional nuclear channel. Changing the model resets the parameters to its defaults (diameter 6.5 for `nuclei`, 30 for the cyto models). | Flexible cell or nuclei segmentation. |
 | **Omnipose** | One channel, specialized Omnipose/custom model, diameter, mask threshold, flow threshold. | Bacteria, elongated objects, plant cells, worms, and other non-round shapes. |
 | **Mask R-CNN** | One channel or the brightfield RGB scan, a nucleAIzer model (General nucleus; Tissue nucleus H&E or IHC for brightfield; Fluorescent cytoplasm, which also takes an optional nuclear channel), pixel size, object diameter in µm, smoothing, minimum confidence, NMS threshold, optional hole filling and largest-component cleanup. The image is rescaled so objects of the given diameter match the size the model was trained at, then segmented in overlapping tiles with live progress. Smoothing (σ = 1 by default for channels) matters for noisy, low-resolution channels such as IMC. | Nuclei in fluorescence and in H&E/IHC brightfield scans at any resolution; whole cells from a cytoplasm stain. |
+| **HoverFast** | The brightfield RGB scan, stain (H&E, or the hematoxylin of an IHC/DAB scan), pixel size, minimum nucleus area in µm², optional hole filling and largest-component cleanup. The scan is rescaled to HoverFast's 40x (about 0.25 µm/px) and segmented in overlapping 1024 px tiles with live progress, on the GPU when there is one. | Fast nuclei in H&E (and IHC) whole-slide scans. |
 
 Nuclei and cell layers from the same run are segmented independently: a cell can contain no nucleus or several, and a nucleus and a cell with the same label number are not related.
 
@@ -497,7 +500,7 @@ move between the two at any point.
 | --- | --- |
 | Data | `open_data` (images, SpatialData, projects), `list_layers`, `crop`, `set_options` (pixel size), `save_project`, `close_dataset` |
 | Pre-processing | `preprocess` (Filter and Merge tabs), `make_brightfield` |
-| Segmentation | `segment` (watershed, StarDist, Cellpose, Omnipose, InstanSeg, Mesmer, Mask R-CNN; full image, box or regions; new mask or overwrite), `list_models`, `download_models` |
+| Segmentation | `segment` (watershed, StarDist, Cellpose, Omnipose, InstanSeg, Mesmer, Mask R-CNN, HoverFast; full image, box or regions; new mask or overwrite), `list_models`, `download_models` |
 | Masks | `mask_op` (expand, filter by size, merge, CellSampler) |
 | Positivity | `add_region`, `measure`, `positivity` (threshold or AI), `set_thresholds`, `edit_layers` (active, rename, delete) |
 | Cell types | `phenotypes` (the phenotype table, CSV in/out), `identify_cells` (gating or from clusters), `cluster` (k-means, PhenoGraph, … with optional t-SNE/UMAP) |

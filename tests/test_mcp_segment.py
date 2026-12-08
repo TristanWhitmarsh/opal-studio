@@ -173,7 +173,8 @@ class GuiAndServerAgree(unittest.TestCase):
                 self.assertIn("area='box' needs", await call(
                     "segment", {"channels": ["DNA"], "area": "box"}, True))
                 out = await call("list_models", {})
-                for m in ("stardist:", "cellpose:", "omnipose:", "instanseg:", "mesmer:", "maskrcnn:"):
+                for m in ("stardist:", "cellpose:", "omnipose:", "instanseg:", "mesmer:", "maskrcnn:",
+                          "hoverfast:"):
                     self.assertIn(m, out)
                 out = await call("download_models", {"models": ["stardist/IMC"]})
                 self.assertIn("installed at", out)

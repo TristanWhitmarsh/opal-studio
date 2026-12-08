@@ -16,6 +16,7 @@ _FIXED = {
     "instanseg": ["single_channel_nuclei", "fluorescence_nuclei_and_cells", "brightfield_nuclei"],
     "mesmer": ["Default (DeepCell)"],
     "maskrcnn": [],
+    "hoverfast": [],
 }
 
 #: Models that take the brightfield RGB scan, and nothing else.
@@ -23,6 +24,7 @@ RGB_MODELS = {
     "stardist": {"2D_versatile_he"},
     "instanseg": {"brightfield_nuclei"},
     "maskrcnn": {"Tissue nucleus H&E", "Tissue nucleus IHC"},
+    "hoverfast": {"Cross-tissue H&E"},
 }
 
 #: Models that take fluorescence channels only (never the RGB scan).

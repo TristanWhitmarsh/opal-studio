@@ -156,7 +156,7 @@ what input it takes, and (for one method) its parameters with defaults.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `method` | string (optional) | `None` | A segmentation method (stardist, cellpose, omnipose, instanseg, mesmer, maskrcnn). Omit for all. |
+| `method` | string (optional) | `None` | A segmentation method (stardist, cellpose, omnipose, instanseg, mesmer, maskrcnn, hoverfast). Omit for all. |
 
 ## download_models
 
@@ -230,11 +230,19 @@ maskrcnn: Mask R-CNN with nucleAIzer's models (TensorFlow).
   - nms_threshold (float in [0.01, 1], default 0.35): how much detected boxes may overlap.
   - fill_holes (bool, default False): fill holes inside each object.
   - keep_largest (bool, default False): if an object is split into pieces, keep only its largest piece.
+hoverfast: HoverFast nuclei in H&E (and hematoxylin of IHC) scans, at 40x (PyTorch).
+  Channels: the brightfield RGB scan.
+  Models: Cross-tissue H&E (default); see list_models.
+  - pixel_size (float in [0.001, 1000], default 0.25): image resolution in µm per pixel; the scan is rescaled to HoverFast's 40x (about 0.25).
+  - stain ('he' | 'ihc_dab', default 'he'): 'he', or 'ihc_dab' to segment the hematoxylin of an IHC (DAB) scan.
+  - min_area (float in [0, 10000], default 5.0): drop nuclei smaller than this (µm²).
+  - fill_holes (bool, default False): fill holes inside each object.
+  - keep_largest (bool, default False): if an object is split into pieces, keep only its largest piece.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `channels` | list of string | required | Input channel(s): layer IDs, names, or a unique part of a name (e.g. 'DNA1'); or ['rgb'] for the brightfield scan. |
-| `method` | string | `'watershed'` | Method: watershed, stardist, cellpose, omnipose, instanseg, mesmer, maskrcnn. |
+| `method` | string | `'watershed'` | Method: watershed, stardist, cellpose, omnipose, instanseg, mesmer, maskrcnn, hoverfast. |
 | `model` | string (optional) | `None` | Model name (see list_models). Default: the method's first model. |
 | `params` | object (optional) | `None` | Method parameters; see this tool's description. |
 | `area` | `full` \\| `box` \\| `region` \\| `regions` | `'full'` | Where to segment. |

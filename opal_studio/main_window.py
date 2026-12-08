@@ -1846,7 +1846,7 @@ class MainWindow(QMainWindow):
         # Pixel size → segmentation tabs that expose a _pixel_size field
         ps = session.get("pixel_size")
         if ps:
-            for attr in ("_instanseg_tab", "_mesmer_tab", "_maskrcnn_tab"):
+            for attr in ("_instanseg_tab", "_mesmer_tab", "_maskrcnn_tab", "_hoverfast_tab"):
                 tab = getattr(self._ops_panel, attr, None)
                 field = getattr(tab, "_pixel_size", None)
                 if field is not None:

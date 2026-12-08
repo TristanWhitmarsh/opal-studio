@@ -458,6 +458,50 @@ def run_segmentation_task_pipe(conn, params, input_channels_data, stop_event=Non
                                          keep_largest=params.get("keep_largest", False))
             results.append((labels, f"Mask R-CNN ({name})", False))
 
+        elif method == "hoverfast":
+            preload_torch_cudnn()
+            from opal_studio import hoverfast_segmentation as hfseg
+
+            weights = params.get("model_path")
+            if not weights or not os.path.isfile(weights):
+                raise ValueError(f"No HoverFast weights at {weights!r}.")
+            rgb = input_channels_data[0]
+            if rgb.ndim != 3 or rgb.shape[2] < 3:
+                raise ValueError("HoverFast takes the brightfield RGB scan.")
+            offset_y = params.get("crop_offset_y", 0)
+            offset_x = params.get("crop_offset_x", 0)
+            full_shape = params.get("full_shape") or list(rgb.shape[:2])
+            preview = params.get("override_name", "HoverFast")
+
+            def on_tile(done, total, y0, x0, y1, x1, tile_labels):
+                conn.send({
+                    "type": "tile_update",
+                    "tile_idx": done - 1,
+                    "n_tiles": total,
+                    "y0": y0 + offset_y, "x0": x0 + offset_x,
+                    "y1": y1 + offset_y, "x1": x1 + offset_x,
+                    "tile_labels": tile_labels.copy(),
+                    "full_shape": full_shape,
+                    "name": preview,
+                    "is_cell_mask": False,
+                    "target_mode": params.get("target_mode", "new"),
+                    "target_mask_index": params.get("target_mask_index"),
+                })
+
+            labels = hfseg.segment(
+                rgb, weights, float(params.get("pixel_size", 0.25)),
+                stain=params.get("stain", "he"),
+                min_area_um2=float(params.get("min_area", hfseg.DEFAULT_MIN_AREA_UM2)),
+                on_tile=on_tile,
+                should_stop=(stop_event.is_set if stop_event is not None else None))
+            if labels is None:
+                conn.send({"type": "cancelled"})
+                return
+            labels = _postprocess_labels(labels,
+                                         fill_holes=params.get("fill_holes", False),
+                                         keep_largest=params.get("keep_largest", False))
+            results.append((labels, "HoverFast", False))
+
         elif method == "mesmer":
             preload_conda_cuda11()
             import tensorflow as tf

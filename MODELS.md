@@ -77,6 +77,32 @@ U-Net refinement on top of these weights; Opal Studio uses the Mask R-CNN alone.
 framework for nucleus segmentation using image style transfer. *Cell Systems* 10,
 453–458 (2020). [doi:10.1016/j.cels.2020.04.003](https://doi.org/10.1016/j.cels.2020.04.003)
 
+## HoverFast
+
+The **HoverFast** tab runs HoverFast's network (a small U-Net with HoVer-Net's
+horizontal and vertical distance maps), vendored in `opal_studio/hoverfast/` (BSD-3-Clause,
+from [choosehappy/HoverFast](https://github.com/choosehappy/HoverFast)) with its
+watershed post-processing in `opal_studio/hoverfast_segmentation.py`; no HoverFast
+package is installed. Its weights, `hoverfast_crosstissue_best_model.safetensors`
+(4 MB), are downloaded from the HoverFast repository at a pinned commit into
+`<models>/hoverfast/cross_tissue/` and checked against their MD5. Licence:
+**BSD-3-Clause**.
+
+| Model | Trained on |
+|---|---|
+| Cross-tissue H&E | Nuclei in H&E scans of several tissues (TCGA), at 40x |
+
+The model works at 40x (about 0.25 µm/px), so scans at other resolutions are rescaled
+by the nearest power of two, as HoverFast does, and the nuclei mapped back. Like
+HoverFast on a whole slide, the scan is segmented in 1024 px tiles overlapping by
+128 px, and each nucleus is kept from the tile whose middle it falls in. The IHC stain
+option segments the hematoxylin alone, separated out of the RGB as HoverFast does.
+On the same tile, the network output and the nuclei are identical to HoverFast's own.
+
+**Citation.** Liakopoulos P. *et al.* HoverFast: an accurate, high-throughput,
+clinically deployable nuclear segmentation tool for brightfield digital pathology
+images. [arXiv:2405.14028](https://arxiv.org/abs/2405.14028) (2024).
+
 **StarDist `2D_versatile_he`.** The model archive carries no licence of its own. It
 was trained on the MoNuSeg and TNBC datasets, whose terms are worth checking before
 commercial use.
@@ -112,4 +138,6 @@ engine's model list:
 - Mask R-CNN — a folder containing a Matterport Mask R-CNN `.h5` weights file with a
   ResNet-101 backbone and two classes (background and object), trained with objects
   80 px across
+- HoverFast — a folder containing a HoverFast `.safetensors` weights file (its network
+  settings are read from the file's metadata)
 - Omnipose — the weights file itself, under `<models>/omnipose/`

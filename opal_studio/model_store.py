@@ -21,6 +21,10 @@ Two kinds of model, handled differently:
   downloaded here from nucleAIzer's own Zenodo record (CC BY 4.0), as single
   ``.h5`` files checked against the MD5 Zenodo publishes.
 
+* **HoverFast's weights** — likewise vendored (``opal_studio.hoverfast``, BSD-3):
+  one ``.safetensors`` file from the HoverFast repository, at a pinned commit,
+  checked against its MD5.
+
 Downloaded models go into ``models/`` inside the installed package, next to the
 code, so nothing is scattered elsewhere on the machine. ``OPAL_STUDIO_MODELS``
 overrides the location if it is set — for shared storage on a cluster, say.
@@ -89,6 +93,12 @@ def _nucleaizer(key: str, name: str, filename: str, md5: str) -> ModelSpec:
                      name, "nucleAIzer", "CC BY 4.0", filename, md5)
 
 
+#: HoverFast's cross-tissue H&E weights (Liakopoulos et al., 2024), at a pinned commit.
+HOVERFAST_URL = ("https://raw.githubusercontent.com/choosehappy/HoverFast/"
+                 "a94704aded0a3560972d2812fe5754179fbe1b29/"
+                 "hoverfast_crosstissue_best_model.safetensors")
+
+
 MODELS: dict[str, ModelSpec] = {m.key: m for m in [
     _own("cellpos",          "cellpos",   "Cell positivity"),
     _own("stardist/General", "stardist",  "General"),
@@ -110,6 +120,9 @@ MODELS: dict[str, ModelSpec] = {m.key: m for m in [
                 "mask_rcnn_tissue_bluebrown.h5", "f2b3e5736e2402d35175b7a6e5f8e702"),
     _nucleaizer("maskrcnn/fluorescent_cytoplasm", "Fluorescent cytoplasm",
                 "mask_rcnn_cytoplasm.h5", "1d5f6562cade3380f92ef46c6c0cf9a9"),
+    ModelSpec("hoverfast/cross_tissue", HOVERFAST_URL, "hoverfast", "Cross-tissue H&E",
+              "HoverFast", "BSD-3-Clause", "hoverfast_crosstissue_best_model.safetensors",
+              "a528cfd3c57eea6d97db55b42920511d"),
 ]}
 
 #: The positivity CNN inside the ``cellpos`` model.
@@ -376,8 +389,8 @@ def ensure(key: str, progress: Optional[Progress] = None) -> Path:
 def entrypoint(key: str, path: Path) -> Path:
     """What a segmentation method loads from an installed model folder.
 
-    StarDist and InstanSeg load a folder; Cellpose, Mesmer and Mask R-CNN load one
-    file inside it; the positivity model is a single named file.
+    StarDist and InstanSeg load a folder; Cellpose, Mesmer, Mask R-CNN and
+    HoverFast load one file inside it; the positivity model is a single named file.
     """
     method = key.split("/", 1)[0]
     if key == "cellpos":
@@ -398,6 +411,11 @@ def entrypoint(key: str, path: Path) -> Path:
         if not weights:
             raise DownloadError(f"no .h5 weights file in {path}")
         return max(weights, key=lambda p: p.stat().st_size)
+    if method == "hoverfast" and path.is_dir():
+        weights = sorted(path.glob("*.safetensors"))
+        if not weights:
+            raise DownloadError(f"no .safetensors weights file in {path}")
+        return weights[0]
     if method == "cellpose" and path.is_dir():
         # A Cellpose model is one extension-less weights file; skip anything that
         # is plainly documentation or an image.

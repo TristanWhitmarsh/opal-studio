@@ -350,6 +350,10 @@ def _worker_params(method, model_name, model_data, used, rgb):
                     diameter=used["diameter"], smoothing=used["smoothing"], confidence=used["confidence"],
                     nms_threshold=used["nms_threshold"], fill_holes=used["fill_holes"],
                     keep_largest=used["keep_largest"])
+    if method == "hoverfast":
+        return dict(model_name=model_name, model_path=model_data, pixel_size=used["pixel_size"],
+                    stain=used["stain"], min_area=used["min_area"], fill_holes=used["fill_holes"],
+                    keep_largest=used["keep_largest"])
     raise ValueError(f"unknown method {method!r}")
 
 
@@ -364,6 +368,10 @@ def check_inputs(method: str, model: Optional[str], channels: list, rgb: bool) -
     if method == "watershed":
         if rgb:
             raise ValueError("watershed takes channels (for a brightfield scan, its Hematoxylin channel)")
+        return
+    if method == "hoverfast":
+        if not rgb:
+            raise ValueError("HoverFast takes the brightfield RGB scan (channels=['rgb'])")
         return
     rgb_only = model in M.RGB_MODELS.get(method, set())
     if rgb_only and not rgb:

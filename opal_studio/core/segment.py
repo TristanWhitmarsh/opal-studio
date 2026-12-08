@@ -325,12 +325,26 @@ METHODS: dict[str, MethodSpec] = {
         models="General nucleus (default), Tissue nucleus H&E, Tissue nucleus IHC, Fluorescent "
                "cytoplasm; see list_models.",
     ),
+    "hoverfast": MethodSpec(
+        "hoverfast",
+        "HoverFast nuclei in H&E (and hematoxylin of IHC) scans, at 40x (PyTorch).",
+        "the brightfield RGB scan.",
+        (
+            Param("pixel_size", float, 0.25, "image resolution in µm per pixel; the scan is "
+                  "rescaled to HoverFast's 40x (about 0.25).", min=0.001, max=1000.0),
+            Param("stain", str, "he", "'he', or 'ihc_dab' to segment the hematoxylin of an "
+                  "IHC (DAB) scan.", choices=("he", "ihc_dab")),
+            Param("min_area", float, 5.0, "drop nuclei smaller than this (µm²).", min=0.0, max=10000.0),
+            _FILL, _LARGEST,
+        ),
+        models="Cross-tissue H&E (default); see list_models.",
+    ),
 }
 
 #: The model each method uses when none is given (the GUI tab's first entry).
 DEFAULT_MODELS = {"stardist": "2D_versatile_fluo", "cellpose": "nuclei", "omnipose": "bact_phase_omni",
                   "instanseg": "single_channel_nuclei", "mesmer": "Default (DeepCell)",
-                  "maskrcnn": "General nucleus", "watershed": None}
+                  "maskrcnn": "General nucleus", "hoverfast": "Cross-tissue H&E", "watershed": None}
 
 
 def describe_methods() -> str:
@@ -352,6 +366,7 @@ METHOD_NAMES = {
     "watershed": "Watershed",
     "mesmer": "Mesmer",
     "maskrcnn": "Mask R-CNN",
+    "hoverfast": "HoverFast",
 }
 
 

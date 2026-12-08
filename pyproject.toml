@@ -124,8 +124,9 @@ include = ["opal_studio*"]
 include-package-data = true
 
 [tool.setuptools.package-data]
-# maskrcnn/LICENSE: the MIT licence of the vendored Matterport Mask R-CNN code.
-"opal_studio" = ["icons/*", "*.png", "*.ico", "maskrcnn/LICENSE"]
+# maskrcnn/LICENSE: the MIT licence of the vendored Matterport Mask R-CNN code;
+# hoverfast/LICENSE: the BSD-3 licence of the vendored HoverFast network.
+"opal_studio" = ["icons/*", "*.png", "*.ico", "maskrcnn/LICENSE", "hoverfast/LICENSE"]
 
 [tool.setuptools.exclude-package-data]
 # Model weights are NOT shipped in the wheel (they are ~550 MB). Opal Studio's

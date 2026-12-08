@@ -1649,6 +1649,109 @@ class MaskRCNNTab(QWidget):
             "keep_largest": self._keep_largest.isChecked(),
         })
 
+class HoverFastTab(QWidget):
+    """Sub-widget for HoverFast nucleus segmentation of brightfield (H&E / IHC) scans."""
+    runRequested = Signal(dict)
+
+    BRIGHTFIELD = "Brightfield (RGB)"
+    STAINS = (("H&E", "he"), ("IHC (DAB): hematoxylin", "ihc_dab"))
+
+    def __init__(self, channel_model, parent=None):
+        super().__init__(parent)
+        self._channel_model = channel_model
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(6)
+
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(8)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setHorizontalSpacing(4)
+
+        self._channel_combo = QComboBox()
+        self._channel_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._channel_combo.setMinimumWidth(50)
+        self._channel_combo.setToolTip("HoverFast segments the brightfield RGB scan.")
+        form.addRow("Channel:", self._channel_combo)
+
+        self._model_combo = QComboBox()
+        self._model_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._model_combo.setMinimumWidth(50)
+        self._model_combo.setToolTip(
+            "HoverFast's cross-tissue model (BSD-3-Clause), trained on H&E scans of\n"
+            "several tissues at 40x; downloaded on first use.")
+        from opal_studio.core.models import catalog
+        for text, data in catalog("hoverfast"):
+            self._model_combo.addItem(text, data)
+        form.addRow("Model:", self._model_combo)
+
+        self._stain_combo = QComboBox()
+        for text, value in self.STAINS:
+            self._stain_combo.addItem(text, value)
+        self._stain_combo.setToolTip(
+            "H&E: the scan as it is. IHC (DAB): the hematoxylin is separated out and\n"
+            "segmented on its own, as HoverFast does for IHC.")
+        form.addRow("Stain:", self._stain_combo)
+
+        self._pixel_size = QLineEdit("0.25")
+        self._pixel_size.setValidator(QDoubleValidator(0.001, 1000.0, 4))
+        self._pixel_size.setFixedWidth(60)
+        self._pixel_size.setToolTip(
+            "The resolution of the scan in micrometres per pixel (μm/px). HoverFast works\n"
+            "at 40x (about 0.25 μm/px); other scans are rescaled to it.")
+        form.addRow("Pixel Size (μm):", self._pixel_size)
+
+        self._min_area = QLineEdit("5")
+        self._min_area.setValidator(QDoubleValidator(0.0, 10000.0, 2))
+        self._min_area.setFixedWidth(60)
+        self._min_area.setToolTip("Nuclei smaller than this area (μm²) are dropped.")
+        form.addRow("Min. area (μm²):", self._min_area)
+
+        self._fill_holes = QCheckBox("Fill holes")
+        self._fill_holes.setToolTip("Fill internal holes in detected masks.")
+        form.addRow(self._fill_holes)
+
+        self._keep_largest = QCheckBox("Keep largest component")
+        self._keep_largest.setToolTip(
+            "If an object is split into pieces, keep only its largest connected component.")
+        form.addRow(self._keep_largest)
+
+        layout.addLayout(form)
+
+        self._run_btn = QPushButton("Run HoverFast")
+        self._run_btn.clicked.connect(self._on_run)
+        layout.addWidget(self._run_btn)
+
+        self._refresh_channels()
+        self._channel_model.modelReset.connect(self._refresh_channels)
+        self._channel_model.rowsInserted.connect(lambda: self._refresh_channels())
+        self._channel_model.rowsRemoved.connect(lambda: self._refresh_channels())
+
+    def _refresh_channels(self):
+        # Only the brightfield scan: HoverFast was trained on RGB alone.
+        self._channel_combo.clear()
+        if getattr(self._channel_model, "has_brightfield", False):
+            self._channel_combo.addItem(self.BRIGHTFIELD, -1)
+        self._run_btn.setEnabled(self._channel_combo.count() > 0)
+
+    def _on_run(self):
+        if self._channel_combo.currentIndex() < 0 or self._model_combo.currentIndex() < 0:
+            return
+        self.runRequested.emit({
+            "method": "hoverfast",
+            "channel_indices": [-1],
+            "model_name": self._model_combo.currentText(),
+            "model_path": self._model_combo.currentData(),
+            "pixel_size": float(self._pixel_size.text() or 0.25),
+            "stain": self._stain_combo.currentData(),
+            "min_area": float(self._min_area.text() or 0.0),
+            "fill_holes": self._fill_holes.isChecked(),
+            "keep_largest": self._keep_largest.isChecked(),
+        })
+
 class WatershedTab(QWidget):
     """Sub-widget for Watershed segmentation parameters."""
     runRequested = Signal(dict)
@@ -3007,6 +3110,10 @@ class OperationsPanel(QWidget):
         self._maskrcnn_tab = MaskRCNNTab(self._channel_model)
         self._maskrcnn_tab.runRequested.connect(self._on_run_segmentation)
         self._seg_tabs.addTab(self._maskrcnn_tab, self._spacer_icon, "Mask R-CNN")
+
+        self._hoverfast_tab = HoverFastTab(self._channel_model)
+        self._hoverfast_tab.runRequested.connect(self._on_run_segmentation)
+        self._seg_tabs.addTab(self._hoverfast_tab, self._spacer_icon, "HoverFast")
         panel.addWidget(self._seg_tabs)
 
     def _setup_mask_processing_section(self):
@@ -3178,6 +3285,7 @@ class OperationsPanel(QWidget):
         self._watershed_tab.setEnabled(False)
         self._mesmer_tab.setEnabled(False)
         self._maskrcnn_tab.setEnabled(False)
+        self._hoverfast_tab.setEnabled(False)
         self._progress_widget.setVisible(True); self._progress.setRange(0, 0)
         self._cancel_btn.setVisible(True)
         self.runSegmentationRequested.emit(params)
@@ -3242,6 +3350,7 @@ class OperationsPanel(QWidget):
         self._instanseg_tab.setEnabled(True)
         self._mesmer_tab.setEnabled(True)
         self._maskrcnn_tab.setEnabled(True)
+        self._hoverfast_tab.setEnabled(True)
         self._watershed_tab.setEnabled(True)
         self._filter_size_tab.setEnabled(True)
         self._expansion_tab.setEnabled(True)
@@ -3264,7 +3373,8 @@ class OperationsPanel(QWidget):
     def get_pixel_size(self) -> float:
         """Return pixel size in μm/px from the active segmentation tab, defaulting to 1.0."""
         current = self._seg_tabs.currentWidget()
-        for tab in (current, self._instanseg_tab, self._mesmer_tab, self._maskrcnn_tab):
+        for tab in (current, self._instanseg_tab, self._mesmer_tab, self._maskrcnn_tab,
+                    self._hoverfast_tab):
             if hasattr(tab, "_pixel_size"):
                 try:
                     return float(tab._pixel_size.text() or 1.0)
