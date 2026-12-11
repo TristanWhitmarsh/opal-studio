@@ -1,5 +1,5 @@
 # Opal Studio - IMC / H&E OME-TIFF Image Viewer
-__version__ = "0.1.9"
+__version__ = "0.1.10"
 
 
 def _add_conda_library_path() -> None:
