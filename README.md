@@ -510,7 +510,9 @@ move between the two at any point.
 | Jobs | `job` (status, wait, cancel): long operations run as background jobs |
 
 Every tool, parameter and default is listed in [MCP_TOOLS.md](MCP_TOOLS.md) (generated
-from the tools themselves by `python tools/mcp_reference.py`).
+from the tools themselves by `python tools/mcp_reference.py`). [MCP_RECIPES.md](MCP_RECIPES.md)
+has step-by-step approaches for common jobs (looking at the data, masks on crops,
+tumour regions, HoverFast, finding missed nuclei), kept up to date as new ones are found.
 
 The server and the GUI run the same code (`opal_studio/core/`), and the test suite
 checks that they give the same results: identical for the CPU methods, and within a
