@@ -279,7 +279,7 @@ def run_ai_positivity(labels: np.ndarray, channels: list, params: dict, *, image
 
         # Run in worker process
         ctx = multiprocessing.get_context("spawn")
-        queue = multiprocessing.Queue()
+        queue = ctx.Queue()
         proc = ctx.Process(target=run_positivity_task,
                            args=(queue, params, {"labels": labels_ref, "markers": markers_ref}))
         proc.start()
