@@ -23,7 +23,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QMainWindow, QFileDialog, QSplitter, QWidget, QStackedWidget,
     QHBoxLayout, QVBoxLayout, QStatusBar, QMessageBox, QTabWidget,
-    QApplication, QScrollBar, QLabel
+    QApplication, QScrollBar, QLabel, QInputDialog
 )
 
 from opal_studio.cell_area import PolygonArea, cells_in_area, label_centroids
@@ -136,6 +136,7 @@ class MainWindow(QMainWindow):
     positivityFinished = Signal(str)  # message for the "finished" popup
     thresholdMeansReady = Signal(object, object, object, int, object, object)  # labels, cell_means dict, all_thresholds dict, mask_model_idx, cell_ids, inactive channel rows
     contoursReady = Signal(object, object)  # label map, contour_data built from it
+    spatialdataMasksReady = Signal(object, object, object)  # image it belongs to, [(name, labels)], error text
     clusteringHeatmapReady = Signal(object, object, object)  # cluster_ids, channel_names, heatmap_data
     clusteringDimReductionReady = Signal(object, object, object, object)  # tsne_coords, umap_coords, cluster_labels, cluster_colors
     clusteringMetricsReady = Signal(str)
@@ -198,6 +199,7 @@ class MainWindow(QMainWindow):
         self.positivityFinished.connect(self._on_positivity_finished)
         self.thresholdMeansReady.connect(self._on_threshold_means_ready)
         self.contoursReady.connect(self._on_contours_ready)
+        self.spatialdataMasksReady.connect(self._on_spatialdata_masks_ready)
         self.clusteringHeatmapReady.connect(self._on_clustering_heatmap_ready)
         self.clusterTypesIdentified.connect(self._on_cluster_types_identified)
         self.clusteringDimReductionReady.connect(self._on_dim_reduction_ready)
@@ -503,34 +505,57 @@ class MainWindow(QMainWindow):
         if path:
             self._load_spatialdata(path)
 
+    def _choose_spatialdata_image(self, collection) -> int | None:
+        """Ask which image to open when a store holds different images (not
+        slices of one sample). Returns its index, or None if cancelled."""
+        if collection.are_slices():
+            return 0
+        from opal_studio.core.source import spatialdata_image_choices
+        items = spatialdata_image_choices(collection)
+        item, ok = QInputDialog.getItem(
+            self, "Open SpatialData",
+            "This folder holds several images. Which one do you want to open?",
+            items, 0, False)
+        if not ok:
+            return None
+        return items.index(item)
+
     def _load_spatialdata(self, path: str):
         """Open a SpatialData directory and set it as the active image."""
         try:
+            collection = open_spatialdata_collection(path)
+            index = self._choose_spatialdata_image(collection)
+            if index is None:
+                self._status.showMessage("Open cancelled.", 3000)
+                return
+            self._slice_load_timer.stop()
             self._project_path = None
             self.setWindowTitle(_APP_TITLE)
-            collection = open_spatialdata_collection(path)
-            img = collection.open_image(0)
+            img = collection.open_image(index)
             self._image = img
             self._spatialdata_collection = collection
-            self._spatialdata_slice_index = 0
-            self._pending_spatialdata_slice = 0
+            self._spatialdata_slice_index = index
+            self._pending_spatialdata_slice = index
 
             from opal_studio.channel_model import default_active, generate_spaced_colors
             palette = generate_spaced_colors(len(img.channel_names))
             active = default_active(img.channel_names)
 
-            # Efficiently compute per-channel maxima from coarsest level once
+            # Limits start at the intensity percentiles, as for TIFF images:
+            # stretching to the maximum (often a few bright pixels) leaves
+            # fluorescence such as Xenium morphology images almost black.
             self._status.showMessage("Computing channel ranges...")
-            maxima = spatialdata_channel_maxima(img)
+            QApplication.processEvents()
+            ranges = self._channel_display_ranges(img, range(len(img.channel_names)))
 
             channels = []
             for i, name in enumerate(img.channel_names):
-                rgb = palette[i]
+                dmin, dmax, rmin, rmax = ranges[i]
                 channels.append(Channel(
-                    name=name, color=QColor(*rgb),
+                    name=name, color=QColor(*palette[i]),
                     visible=True,
-                    data_min=0.0,
-                    data_max=float(maxima[i]),
+                    data_min=float(dmin), data_max=float(dmax),
+                    range_min=float(rmin), range_max=float(rmax),
                     index=i,
                     active=active[i],
                 ))
@@ -541,22 +566,69 @@ class MainWindow(QMainWindow):
             self._phenotyping_tab.clear()
             self._clustering_heatmap_tab.clear()
 
-            slice_count = len(collection)
-            self._slice_scrollbar.blockSignals(True)
-            self._slice_scrollbar.setRange(1, slice_count)
-            self._slice_scrollbar.setValue(1)
-            self._slice_scrollbar.blockSignals(False)
-            self._slice_label.setText(
-                f"Slice 1 / {slice_count}: {collection.image_names[0]}"
-            )
-            self._slice_controls.setVisible(slice_count > 1)
-            self._status.showMessage(
-                f"Loaded SpatialData: {Path(path).name} (slice 1 of {slice_count})",
-                5000,
-            )
+            image_name = collection.image_names[index]
+            if collection.are_slices():
+                slice_count = len(collection)
+                self._slice_scrollbar.blockSignals(True)
+                self._slice_scrollbar.setRange(1, slice_count)
+                self._slice_scrollbar.setValue(index + 1)
+                self._slice_scrollbar.blockSignals(False)
+                self._slice_label.setText(
+                    f"Slice {index + 1} / {slice_count}: {image_name}"
+                )
+                self._slice_controls.setVisible(slice_count > 1)
+                message = f"Loaded SpatialData: {Path(path).name} (slice {index + 1} of {slice_count})"
+            else:
+                self._slice_controls.hide()
+                message = f"Loaded SpatialData: {Path(path).name} ({image_name})"
+            self._status.showMessage(message, 5000)
+
+            self._load_spatialdata_masks(collection, img, image_name)
         except Exception as e:
             import traceback; traceback.print_exc()
             QMessageBox.critical(self, "Error", f"Could not load SpatialData: {e}")
+
+    def _load_spatialdata_masks(self, collection, img, image_name: str):
+        """Read the store's label masks that belong to *image_name* (same pixel
+        grid and coordinate system) in the background and add them as masks."""
+        try:
+            names = collection.matching_labels(image_name)
+        except Exception:
+            import traceback; traceback.print_exc()
+            return
+        if not names:
+            return
+        self._status.showMessage(f"Loading masks: {', '.join(names)}…")
+
+        def _read():
+            from opal_studio.core.source import spatialdata_masks
+            try:
+                masks, errors = spatialdata_masks(collection, image_name)
+            except Exception as exc:
+                import traceback; traceback.print_exc()
+                masks, errors = [], [str(exc)]
+            self.spatialdataMasksReady.emit(img, masks, "\n".join(errors))
+
+        threading.Thread(target=_read, daemon=True).start()
+
+    @Slot(object, object, object)
+    def _on_spatialdata_masks_ready(self, img, masks, errors):
+        if img is not self._image:          # another image was opened meanwhile
+            return
+        for name, labels in masks:
+            self._channel_model.add_channel(Channel(
+                name=self._channel_model.get_unique_name(name),
+                color=QColor(255, 255, 255),
+                visible=False,
+                is_mask=True,
+                mask_data=labels,
+                index=-1,
+            ))
+        if masks:
+            self._status.showMessage(
+                f"Loaded masks: {', '.join(name for name, _ in masks)}", 5000)
+        if errors:
+            QMessageBox.warning(self, "Masks", f"Could not load some masks:\n{errors}")
 
     @Slot(int)
     def _on_spatialdata_slice_changed(self, value: int):
@@ -1706,6 +1778,8 @@ class MainWindow(QMainWindow):
                 collection = open_spatialdata_collection(src)
                 self._spatialdata_collection = collection
                 idx = int(ref.get("slice_index", 0) or 0)
+                if ref.get("image_name") in collection.image_names:
+                    idx = collection.image_names.index(ref["image_name"])
                 idx = max(0, min(idx, len(collection) - 1))
                 img = collection.open_image(idx)
                 self._spatialdata_slice_index = idx
@@ -1792,7 +1866,7 @@ class MainWindow(QMainWindow):
                 self._ensure_contours(ch)
 
         # ── Slice controls (SpatialData multi-slice) ────────────────────────
-        if collection is not None and len(collection) > 1:
+        if collection is not None and len(collection) > 1 and collection.are_slices():
             self._slice_scrollbar.blockSignals(True)
             self._slice_scrollbar.setRange(1, len(collection))
             self._slice_scrollbar.setValue(self._spatialdata_slice_index + 1)

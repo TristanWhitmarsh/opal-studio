@@ -1,15 +1,18 @@
 """
-Image loader for TIFF / OME-TIFF and SpatialData (Zarr V3) files with pyramid support.
+Image loader for TIFF / OME-TIFF and SpatialData (Zarr V2 or V3) files with pyramid support.
 
 Uses tifffile with efficient caching and lazy page-level reading to handle
 massive multi-channel datasets without exhausting memory.  SpatialData
 directories are read without the spatialdata library by manually decoding
-Zarr V3 chunks (zstd-compressed) via numcodecs.
+Zarr chunks via numcodecs: Zarr V3 (zstd, blosc, gzip) and Zarr V2 (any
+numcodecs compressor, e.g. blosc lz4 as written by spatialdata 0.4/0.5).
 
 Public API (consumed by main_window, image_canvas, image_renderer):
   open_image(path)              -> ImageData   (OME-TIFF)
-  open_spatialdata(path)        -> ImageData   (SpatialData / Zarr V3)
+  open_spatialdata(path)        -> ImageData   (SpatialData / Zarr V2 or V3)
   open_spatialdata_collection(path) -> SpatialDataCollection
+      .are_slices(), .image_summary(i), .matching_labels(i), .read_label(name)
+  read_zarr_array(path)         -> np.ndarray  (whole Zarr V2/V3 array)
   get_tile(img, level, ch, y_slice, x_slice) -> np.ndarray   (unchanged)
   best_level_for_zoom(img, spp) -> int
   get_cached_tile(cache, img, level, ch, tile_row, tile_col, tile_size) -> np.ndarray
@@ -277,18 +280,218 @@ def _open_plain_image(path: Path) -> ImageData:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# ZarrV3Array — lightweight Zarr V3 chunk reader (no zarr library needed)
+# Zarr metadata, V2 and V3 (no zarr library needed)
+# ──────────────────────────────────────────────────────────────────────────────
+#
+# SpatialData writes Zarr V3 since spatialdata 0.4 and Zarr V2 before it. The
+# two formats differ only in their metadata files and chunk names:
+#
+#   V3: <node>/zarr.json                (attributes under "attributes";
+#                                        OME-Zarr 0.5 under attributes["ome"])
+#       chunks c/0/1/2                  (zstd, blosc or gzip)
+#   V2: <node>/.zgroup / .zarray        (structure)
+#       <node>/.zattrs                  (attributes; OME-Zarr 0.4 at the top)
+#       chunks 0.1.2 or 0/1/2           (blosc, zstd, gzip, lz4 ...)
+#
+# Everything below reads either and hands the rest of the loader one shape.
+
+def _read_json(path: Path) -> dict:
+    # open(), not Path.read_text(), so tests can patch builtins.open.
+    with open(path, 'r') as fh:
+        return json.load(fh)
+
+
+def _is_zarr_node(path: Path) -> bool:
+    """True for a Zarr group or array directory in either format."""
+    return any((path / name).exists()
+               for name in ('zarr.json', '.zgroup', '.zarray', '.zattrs'))
+
+
+def _node_attributes(path: Path) -> dict:
+    """User attributes of a Zarr group or array (V3 zarr.json or V2 .zattrs)."""
+    if (path / 'zarr.json').exists():
+        return _read_json(path / 'zarr.json').get('attributes', {}) or {}
+    if (path / '.zattrs').exists():
+        return _read_json(path / '.zattrs') or {}
+    return {}
+
+
+def _array_metadata(path: Path) -> Optional[dict]:
+    """The array metadata at *path* (V3 zarr.json or V2 .zarray), or None."""
+    if (path / 'zarr.json').exists():
+        meta = _read_json(path / 'zarr.json')
+        return meta if meta.get('node_type', 'array') == 'array' else None
+    if (path / '.zarray').exists():
+        meta = _read_json(path / '.zarray')
+        meta.setdefault('zarr_format', 2)
+        return meta
+    return None
+
+
+def _ome_attributes(attributes: dict) -> dict:
+    """OME-Zarr metadata: under "ome" in OME-Zarr 0.5 (Zarr V3), at the top of
+    the attributes in OME-Zarr 0.4 (Zarr V2)."""
+    ome = attributes.get('ome')
+    return ome if isinstance(ome, dict) else attributes
+
+
+def _coordinate_systems(ome: dict) -> set[str]:
+    """Names of the SpatialData coordinate systems an element is placed in.
+
+    SpatialData records them as the ``output`` of the transformations of the
+    element's first multiscale (e.g. ``global`` for a Xenium morphology image,
+    ``IMC`` for an IMC image registered to it).
+    """
+    names: set[str] = set()
+    for multiscale in ome.get('multiscales', []) or []:
+        for transform in multiscale.get('coordinateTransformations', []) or []:
+            output = transform.get('output') if isinstance(transform, dict) else None
+            name = output.get('name') if isinstance(output, dict) else output
+            if name:
+                names.add(str(name))
+    return names
+
+
+def _codec(config: dict):
+    """A numcodecs decoder for one V2 compressor/filter or V3 bytes codec."""
+    if _numcodecs is None:
+        raise RuntimeError("numcodecs is required to read compressed Zarr chunks")
+    if 'id' in config:                                   # Zarr V2
+        return _numcodecs.get_codec(dict(config))
+    name = config.get('name', '')
+    if name == 'zstd':
+        return _ZSTD_DECODER
+    if name == 'blosc':
+        # Blosc chunks describe their own typesize and shuffle, so decoding
+        # needs none of the V3 configuration (which spells them differently).
+        return _numcodecs.Blosc()
+    if name == 'gzip':
+        return _numcodecs.GZip()
+    raise ValueError(f"Zarr codec '{name}' is not supported")
+
+
+class _ChunkFormat:
+    """Shape, data type, chunk names and decompression of one Zarr array."""
+
+    def __init__(self, meta: dict):
+        self.decoders = []        # applied in order to a chunk file's bytes
+        if meta.get('zarr_format') == 2:
+            self.shape = tuple(meta['shape'])
+            self.chunks = tuple(meta['chunks'])
+            self.dtype = np.dtype(meta['dtype'])
+            if meta.get('order', 'C') != 'C':
+                raise ValueError("Zarr V2 arrays in Fortran order are not supported")
+            fill = meta.get('fill_value')
+            self.fill_value = 0 if fill is None else fill
+            if meta.get('compressor'):
+                self.decoders.append(_codec(meta['compressor']))
+            # Filters were applied before the compressor, so undo them after it.
+            for config in reversed(meta.get('filters') or []):
+                self.decoders.append(_codec(config))
+            self._prefix = None
+            self._separator = meta.get('dimension_separator') or '.'
+            return
+
+        self.shape = tuple(meta['shape'])
+        self.chunks = tuple(meta['chunk_grid']['configuration']['chunk_shape'])
+        self.dtype = np.dtype(meta['data_type'])
+        self.fill_value = meta.get('fill_value', 0)
+        compressors = []
+        for codec in meta.get('codecs', []):
+            name = codec.get('name', '')
+            if name == 'bytes':
+                endian = codec.get('configuration', {}).get('endian')
+                if endian == 'little':
+                    self.dtype = self.dtype.newbyteorder('<')
+                elif endian == 'big':
+                    self.dtype = self.dtype.newbyteorder('>')
+            elif name == 'crc32c':
+                continue          # a checksum appended to the chunk; nothing to undo
+            elif name in ('transpose', 'sharding_indexed'):
+                raise ValueError(f"Zarr codec '{name}' is not supported")
+            else:
+                compressors.append(_codec(codec))
+        # Codecs are listed in encoding order; decode in reverse.
+        self.decoders = [c for c in reversed(compressors) if c is not None]
+        key_encoding = meta.get('chunk_key_encoding', {})
+        if key_encoding.get('name', 'default') == 'default':
+            self._prefix = 'c'
+            default_separator = '/'
+        else:                     # "v2" key encoding inside a V3 array
+            self._prefix = None
+            default_separator = '.'
+        self._separator = key_encoding.get('configuration', {}).get(
+            'separator', default_separator)
+
+    def key(self, index: tuple) -> str:
+        """The chunk file of chunk *index*, relative to the array directory."""
+        parts = [str(i) for i in index]
+        if self._prefix:
+            parts.insert(0, self._prefix)
+        return self._separator.join(parts)
+
+    def decode(self, raw: bytes):
+        for decoder in self.decoders:
+            raw = decoder.decode(raw)
+        return raw
+
+
+def read_zarr_array(path: str | Path) -> np.ndarray:
+    """Read a whole Zarr array (V2 or V3) from disk into memory.
+
+    Used for label masks, which Opal Studio holds in memory. Chunks are read
+    and decompressed in threads (both release the GIL).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import itertools
+
+    path = Path(path)
+    meta = _array_metadata(path)
+    if meta is None:
+        raise FileNotFoundError(f"No Zarr array at {path}")
+    fmt = _ChunkFormat(meta)
+    shape, chunks = fmt.shape, fmt.chunks
+    out = np.full(shape, fmt.fill_value, dtype=fmt.dtype)
+    grid = [range((s + c - 1) // c) for s, c in zip(shape, chunks)]
+
+    def load(index):
+        chunk_path = path / fmt.key(index)
+        if not chunk_path.exists():
+            return                        # missing chunk = fill value
+        with open(chunk_path, 'rb') as fh:
+            values = np.frombuffer(fmt.decode(fh.read()), dtype=fmt.dtype)
+        starts = [i * c for i, c in zip(index, chunks)]
+        actual = tuple(min(c, s - st) for c, s, st in zip(chunks, shape, starts))
+        if values.size == int(np.prod(chunks)):
+            block = values.reshape(chunks)[tuple(slice(0, a) for a in actual)]
+        elif values.size == int(np.prod(actual)):
+            block = values.reshape(actual)
+        else:
+            raise ValueError(f"Unexpected decoded chunk size {values.size} at {chunk_path}")
+        out[tuple(slice(st, st + a) for st, a in zip(starts, actual))] = block
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for _ in pool.map(load, itertools.product(*grid)):
+            pass
+    return out
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ZarrV3Array — lightweight Zarr chunk reader (no zarr library needed)
 # ──────────────────────────────────────────────────────────────────────────────
 
 class ZarrV3Array:
     """
-    Minimal numpy-compatible reader for a Zarr V3 array stored on disk.
+    Minimal numpy-compatible reader for a (C, Y, X) Zarr array stored on disk.
+
+    Despite the name it reads Zarr V2 arrays too (older SpatialData stores);
+    the name is kept because the renderer and segmentation code check for it.
 
     Supports `arr[c, y0:y1, x0:x1]` style indexing which is all that the
     image renderer (via _read_channel_slice) and segmentation engine need.
 
-    Chunks are zstd-compressed raw bytes. The chunk directory layout follows
-    the Zarr V3 default separator convention: ``c/y_tile/x_tile``.
+    Chunk names and compression come from the array's metadata
+    (see _ChunkFormat): ``c/y_tile/x_tile`` with zstd for SpatialData V3.
 
     Thread-safety: multiple threads may call __getitem__ concurrently because
     each call opens files independently (no shared file handles).
@@ -296,28 +499,11 @@ class ZarrV3Array:
 
     def __init__(self, array_path: Path, meta: dict):
         self._path = array_path
-        self._shape = tuple(meta['shape'])         # (C, Y, X)
-        cs = meta['chunk_grid']['configuration']['chunk_shape']
-        self._chunk_shape = tuple(cs)              # (c_c, c_y, c_x)
-        self._dtype = np.dtype(meta['data_type'])
-        self._fill_value = meta.get('fill_value', 0)
-        # Detect codec from codecs list
-        codecs = meta.get('codecs', [])
-        self._codec = None
-        for codec in codecs:
-            name = codec.get('name', '')
-            if name == 'bytes':
-                endian = codec.get('configuration', {}).get('endian')
-                if endian == 'little':
-                    self._dtype = self._dtype.newbyteorder('<')
-                elif endian == 'big':
-                    self._dtype = self._dtype.newbyteorder('>')
-            if name == 'zstd' and _ZSTD_DECODER is not None:
-                self._codec = _ZSTD_DECODER
-
-        key_encoding = meta.get('chunk_key_encoding', {})
-        self._chunk_key_name = key_encoding.get('name', 'default')
-        self._chunk_separator = key_encoding.get('configuration', {}).get('separator', '/')
+        self._format = _ChunkFormat(meta)
+        self._shape = self._format.shape           # (C, Y, X)
+        self._chunk_shape = self._format.chunks    # (c_c, c_y, c_x)
+        self._dtype = self._format.dtype
+        self._fill_value = self._format.fill_value
 
         # All channels in a SpatialData tile are commonly stored in one chunk.
         # Cache decoded chunks so concurrent per-channel rendering reads and
@@ -436,11 +622,7 @@ class ZarrV3Array:
         return out
 
     def _chunk_path(self, c_chunk: int, y_chunk: int, x_chunk: int) -> Path:
-        indices = [str(c_chunk), str(y_chunk), str(x_chunk)]
-        if self._chunk_key_name == 'default':
-            indices.insert(0, 'c')
-        key = self._chunk_separator.join(indices)
-        return self._path / key
+        return self._path / self._format.key((c_chunk, y_chunk, x_chunk))
 
     def _read_chunk(self, c_chunk: int, y_chunk: int, x_chunk: int) -> Optional[np.ndarray]:
         key = (c_chunk, y_chunk, x_chunk)
@@ -463,9 +645,7 @@ class ZarrV3Array:
                 return None
 
             with open(chunk_path, 'rb') as fh:
-                raw = fh.read()
-            if self._codec is not None:
-                raw = self._codec.decode(raw)
+                raw = self._format.decode(fh.read())
 
             cc, cy, cx = self._chunk_shape
             C, H, W = self._shape
@@ -564,35 +744,17 @@ class SpatialDataCollection:
         if not self.images_dir.is_dir():
             raise FileNotFoundError(f"No 'images' directory found in {self.path}")
 
+        # Consolidated metadata of a Zarr V3 store; V2 stores are read node by
+        # node (their .zmetadata is optional and not always up to date).
         self._metadata: dict[str, dict] = {}
         root_meta_path = self.path / 'zarr.json'
         if root_meta_path.exists():
-            with open(root_meta_path, 'r') as fh:
-                root_meta = json.load(fh)
+            root_meta = _read_json(root_meta_path)
             metadata = root_meta.get('consolidated_metadata', {}).get('metadata', {})
             if isinstance(metadata, dict):
                 self._metadata = metadata
 
-        image_names = []
-        for key, meta in self._metadata.items():
-            if not key.startswith('images/'):
-                continue
-            relative = key[len('images/'):]
-            if relative and '/' not in relative and meta.get('node_type') == 'group':
-                image_names.append(relative)
-
-        if not image_names:
-            image_names = [
-                item.name for item in self.images_dir.iterdir()
-                if item.is_dir() and (item / 'zarr.json').exists()
-            ]
-
-        def natural_key(value: str):
-            import re
-            return [int(part) if part.isdigit() else part.lower()
-                    for part in re.split(r'(\d+)', value)]
-
-        self.image_names = sorted(set(image_names), key=natural_key)
+        self.image_names = self._element_names('images')
         if 'stitched' in self.image_names:
             self.image_names.remove('stitched')
             self.image_names.insert(0, 'stitched')
@@ -600,9 +762,125 @@ class SpatialDataCollection:
             raise FileNotFoundError(f"No valid image group found inside {self.images_dir}")
 
         self._panel = _parse_mcd_panel(self.path)
+        self._summaries: dict[tuple[str, str], dict] = {}
+
+    def _element_names(self, kind: str) -> list[str]:
+        """Names of the groups under images/ or labels/, in natural order."""
+        names = []
+        for key, meta in self._metadata.items():
+            if not key.startswith(kind + '/'):
+                continue
+            relative = key[len(kind) + 1:]
+            if relative and '/' not in relative and meta.get('node_type') == 'group':
+                names.append(relative)
+
+        folder = self.path / kind
+        if not names and folder.is_dir():
+            names = [item.name for item in folder.iterdir()
+                     if item.is_dir() and _is_zarr_node(item)]
+
+        def natural_key(value: str):
+            import re
+            return [int(part) if part.isdigit() else part.lower()
+                    for part in re.split(r'(\d+)', value)]
+
+        return sorted(set(names), key=natural_key)
 
     def __len__(self) -> int:
         return len(self.image_names)
+
+    # ── What each element is, from metadata only ───────────────────────────
+
+    def _summary(self, kind: str, name: str) -> dict:
+        """Channels, full-resolution shape and coordinate systems of one image
+        or label element. Reads metadata files only."""
+        cached = self._summaries.get((kind, name))
+        if cached is not None:
+            return cached
+        group = self.path / kind / name
+        group_meta = self._metadata.get(f'{kind}/{name}')
+        attributes = (group_meta.get('attributes', {}) if group_meta is not None
+                      else _node_attributes(group))
+        ome = _ome_attributes(attributes)
+        try:
+            first = ome['multiscales'][0]['datasets'][0]['path']
+        except (KeyError, IndexError, TypeError):
+            first = '0'
+        level = str(first).strip('/')
+        array_meta = self._metadata.get(f'{kind}/{name}/{level}') or _array_metadata(group / level)
+        shape = tuple(array_meta['shape']) if array_meta else ()
+        try:
+            channels = [str(c.get('label', f'Channel {i}'))
+                        for i, c in enumerate(ome['omero']['channels'])]
+        except (KeyError, TypeError):
+            channels = [f'Channel {i}' for i in range(shape[0])] if len(shape) == 3 else []
+        summary = {
+            'name': name,
+            'shape': shape,                      # (C, Y, X) for images, (Y, X) for labels
+            'yx': tuple(shape[-2:]) if len(shape) >= 2 else (),
+            'channels': channels,
+            'coordinate_systems': _coordinate_systems(ome),
+            'level': level,
+        }
+        self._summaries[(kind, name)] = summary
+        return summary
+
+    def image_summary(self, image: int | str) -> dict:
+        """{name, shape (C, Y, X), yx, channels, coordinate_systems} of an image."""
+        name = self.image_names[image] if isinstance(image, int) else image
+        return self._summary('images', name)
+
+    def are_slices(self) -> bool:
+        """True when the images are slices of one sample (same channels).
+
+        Such stores are browsed with the slice scrollbar. Stores holding
+        different images (e.g. a Xenium morphology image beside a registered
+        IMC image) are not: the user picks which one to open.
+        """
+        if len(self.image_names) < 2:
+            return True
+        try:
+            first = self.image_summary(0)['channels']
+            return all(self.image_summary(i)['channels'] == first
+                       for i in range(1, len(self.image_names)))
+        except Exception:
+            return True           # unreadable metadata: keep the old behaviour
+
+    # ── Label masks ────────────────────────────────────────────────────────
+
+    @property
+    def label_names(self) -> list[str]:
+        return self._element_names('labels')
+
+    def matching_labels(self, image: int | str) -> list[str]:
+        """The label masks that belong to *image*: the same pixel grid (height
+        and width) and, where the store records them, a shared coordinate
+        system. A mask of another image (e.g. Xenium cells beside an IMC
+        image) is left out."""
+        target = self.image_summary(image)
+        matches = []
+        for name in self.label_names:
+            try:
+                label = self._summary('labels', name)
+            except Exception:
+                continue
+            if not label['yx'] or label['yx'] != target['yx']:
+                continue
+            ours, theirs = target['coordinate_systems'], label['coordinate_systems']
+            if ours and theirs and not (ours & theirs):
+                continue
+            matches.append(name)
+        return matches
+
+    def read_label(self, name: str) -> np.ndarray:
+        """The full-resolution label map of a mask, as a 2-D array."""
+        level = self._summary('labels', name)['level']
+        labels = read_zarr_array(self.path / 'labels' / name / level)
+        while labels.ndim > 2 and labels.shape[0] == 1:
+            labels = labels[0]
+        if labels.ndim != 2:
+            raise ValueError(f"Label mask '{name}' has shape {labels.shape}, expected (Y, X)")
+        return labels
 
     def open_image(self, image: int | str = 0) -> ImageData:
         if isinstance(image, int):
@@ -639,8 +917,9 @@ def open_spatialdata(
     OME-TIFF backend.
 
     The directory must contain an ``images/`` sub-directory holding one or more
-    OME-Zarr V3 image groups.  Each group has a ``zarr.json`` with
-    ``attributes.ome.omero.channels`` and ``attributes.ome.multiscales``.
+    OME-Zarr image groups, stored as Zarr V3 (``zarr.json``, OME-Zarr 0.5,
+    metadata under ``attributes.ome``) or Zarr V2 (``.zattrs``/``.zarray``,
+    OME-Zarr 0.4, ``omero``/``multiscales`` at the top level).
 
     If ``extras/mcd_schema.xml`` is present (Standard BioTools MCD format),
     channel names are enriched to ``"Metal(mass) / Protein"`` notation.
@@ -651,8 +930,7 @@ def open_spatialdata(
         Path to the SpatialData root directory (contains ``images/``).
     image_name:
         Name of the image sub-group inside ``images/`` to open.  If *None*,
-        the function picks the first group it finds that has a valid
-        ``zarr.json``.
+        the function picks the first group it finds that is a Zarr group.
 
     Returns
     -------
@@ -670,27 +948,29 @@ def open_spatialdata(
         # Try 'stitched' first (common SpatialData convention), then any group
         candidates = ['stitched'] + sorted(
             d.name for d in images_dir.iterdir()
-            if d.is_dir() and d.name != 'stitched' and (d / 'zarr.json').exists()
+            if d.is_dir() and d.name != 'stitched' and _is_zarr_node(d)
         )
         image_name = next(
-            (c for c in candidates if (images_dir / c / 'zarr.json').exists()),
+            (c for c in candidates if _is_zarr_node(images_dir / c)),
             None
         )
         if image_name is None:
             raise FileNotFoundError(f"No valid image group found inside {images_dir}")
 
     img_root = images_dir / image_name
-    group_meta_path = img_root / 'zarr.json'
     group_meta = (_metadata or {}).get(f'images/{image_name}')
-    if group_meta is None:
-        if not group_meta_path.exists():
-            raise FileNotFoundError(f"zarr.json not found at {group_meta_path}")
-        with open(group_meta_path, 'r') as fh:
-            group_meta = json.load(fh)
+    if group_meta is not None:
+        attributes = group_meta.get('attributes', {}) or {}
+    else:
+        if not _is_zarr_node(img_root):
+            raise FileNotFoundError(f"No zarr.json or .zattrs found in {img_root}")
+        attributes = _node_attributes(img_root)
+    # OME-Zarr 0.5 (Zarr V3) nests under "ome"; 0.4 (Zarr V2) does not.
+    ome = _ome_attributes(attributes)
 
     # ── Channel names from OME-Zarr metadata ───────────────────────────────
     try:
-        ch_defs = group_meta['attributes']['ome']['omero']['channels']
+        ch_defs = ome['omero']['channels']
         metal_names = [str(c.get('label', f'Channel {i}')) for i, c in enumerate(ch_defs)]
     except (KeyError, TypeError):
         metal_names = []
@@ -707,14 +987,14 @@ def open_spatialdata(
 
     # ── Multiscale paths & downsamples ──────────────────────────────────────
     try:
-        multiscales = group_meta['attributes']['ome']['multiscales'][0]
+        multiscales = ome['multiscales'][0]
         datasets = multiscales['datasets']  # list of {path, coordinateTransformations}
     except (KeyError, TypeError, IndexError):
         # Fallback: list numeric sub-directories as levels
         datasets = [
             {'path': str(d.name), 'coordinateTransformations': [{'type': 'scale', 'scale': [1.0, 1.0, 1.0]}]}
-            for d in sorted(img_root.iterdir())
-            if d.is_dir() and d.name.isdigit() and (d / 'zarr.json').exists()
+            for d in sorted(img_root.iterdir(), key=lambda d: int(d.name) if d.name.isdigit() else -1)
+            if d.is_dir() and d.name.isdigit() and _is_zarr_node(d)
         ]
 
     # ── Build LevelInfo list ────────────────────────────────────────────────
@@ -724,14 +1004,12 @@ def open_spatialdata(
 
     for i, ds_entry in enumerate(datasets):
         lvl_path = img_root / ds_entry['path']
-        arr_meta_path = lvl_path / 'zarr.json'
         level_name = str(ds_entry['path']).strip('/')
         arr_meta = (_metadata or {}).get(f'images/{image_name}/{level_name}')
         if arr_meta is None:
-            if not arr_meta_path.exists():
+            arr_meta = _array_metadata(lvl_path)
+            if arr_meta is None:
                 continue
-            with open(arr_meta_path, 'r') as fh:
-                arr_meta = json.load(fh)
 
         shape = tuple(arr_meta['shape'])  # (C, Y, X)
         if len(shape) != 3:

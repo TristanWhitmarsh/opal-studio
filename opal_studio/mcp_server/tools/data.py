@@ -21,7 +21,9 @@ def register(server, app: App) -> None:
             "or an Opal Studio project folder (.zarr) saved by the GUI or by save_project."))],
         slice: Annotated[Optional[str], Field(description=(
             "For a SpatialData folder with several images: the image's name or 0-based "
-            "index. Default: the first. (A project remembers its own.)"))] = None,
+            "index. If the folder holds different images (not slices of one sample) and "
+            "this is omitted, nothing is opened and the images are listed to choose from; "
+            "for slices it defaults to the first. (A project remembers its own.)"))] = None,
         source: Annotated[Optional[str], Field(description=(
             "Projects only: where the project's image is now, if it has moved since "
             "the project was saved."))] = None,
@@ -49,14 +51,45 @@ def register(server, app: App) -> None:
             return describe_dataset(ds_id, ds, detail=True)
         if source:
             raise ValueError("source only applies to opening a project")
+
+        collection = None
+        if p.is_dir() and _zarr_folder_kind(p) == "spatialdata":
+            from opal_studio.core.source import spatialdata_image_choices
+            from opal_studio.image_loader import open_spatialdata_collection
+            collection = open_spatialdata_collection(p)
+            if slice is None and len(collection) > 1 and not collection.are_slices():
+                lines = "\n".join(f"  {i}: {line}" for i, line in
+                                  enumerate(spatialdata_image_choices(collection)))
+                return (f"Nothing opened: {p.name} holds {len(collection)} different images.\n"
+                        f"{lines}\n"
+                        f"Call open_data again with slice set to the image's name or number. "
+                        f"Only the masks that belong to that image are loaded with it.")
+
         source_, info = open_path(p, slice)
         ds = Dataset.from_source(source_)
+
+        mask_note = ""
+        if collection is not None:
+            from opal_studio.core.dataset import Layer
+            from opal_studio.core.source import spatialdata_masks
+            image_name = info["slices"][info["slice"]]
+            masks, errors = spatialdata_masks(collection, image_name)
+            for name, labels in masks:
+                ds.layers.append(Layer(name=ds.unique_name(name), kind="mask", data=labels,
+                                       origin=f"from {p.name}"))
+            if masks:
+                mask_note += f"\nLoaded masks of {image_name}: {', '.join(n for n, _ in masks)}"
+            if errors:
+                mask_note += "\nCould not load masks: " + "; ".join(errors)
+
         ds_id = app.store.add_dataset(ds)
         text = describe_dataset(ds_id, ds, detail=True)
         if info.get("kind") == "spatialdata" and len(info["slices"]) > 1:
-            text += (f"\nSpatialData store with {len(info['slices'])} images; opened "
-                     f"#{info['slice']}. Others: {', '.join(info['slices'][:20])}")
-        return text
+            kind = "slices" if collection is not None and collection.are_slices() else "images"
+            text += (f"\nSpatialData store with {len(info['slices'])} {kind}; opened "
+                     f"#{info['slice']} ({info['slices'][info['slice']]}). "
+                     f"Others: {', '.join(info['slices'][:20])}")
+        return text + mask_note
 
     @tool(server)
     def list_layers(dataset: DatasetRef = None) -> str:

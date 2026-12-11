@@ -269,3 +269,46 @@ def open_path(path: str | Path, slice_index: int | str | None = None):
     from opal_studio.image_loader import open_image
     img = open_image(p)
     return ImageDataSource(img, p.name, _ome_pixel_size(img)), {"kind": "image"}
+
+
+def spatialdata_image_choices(collection) -> list[str]:
+    """One line per image of a SpatialData store: name, channels and size.
+
+    Used to ask which image to open when the store holds different images
+    rather than slices of one sample (see SpatialDataCollection.are_slices).
+    """
+    lines = []
+    for i, name in enumerate(collection.image_names):
+        try:
+            info = collection.image_summary(i)
+            n_ch = len(info["channels"]) or (info["shape"][0] if info["shape"] else 0)
+            h, w = info["yx"]
+            lines.append(f"{name}  ({n_ch} channel{'s' if n_ch != 1 else ''}, {w} x {h})")
+        except Exception:
+            lines.append(name)
+    return lines
+
+
+def spatialdata_masks(collection, image_name: str):
+    """Read the label masks of a SpatialData store that belong to *image_name*
+    (same pixel grid and coordinate system), as int32 label maps.
+
+    Returns ([(name, labels)], [error text]); a mask that cannot be read is
+    reported rather than stopping the others.
+    """
+    import numpy as np
+
+    masks, errors = [], []
+    for name in collection.matching_labels(image_name):
+        try:
+            labels = collection.read_label(name)
+            # Opal's masks are int32. Label ids below 2**31 are the same bits
+            # in uint32, so viewing avoids copying a whole-slide mask.
+            if labels.dtype == np.uint32 and (labels.size == 0 or labels.max() < 2**31):
+                labels = labels.view(np.int32)
+            elif labels.dtype != np.int32:
+                labels = labels.astype(np.int32)
+            masks.append((name, labels))
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+    return masks, errors
