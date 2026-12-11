@@ -389,11 +389,25 @@ def normalise(raw: np.ndarray, low: float, high: float) -> np.ndarray:
     return (raw >= high).astype(np.float32)
 
 
+def keep_hue(canvas: np.ndarray) -> np.ndarray:
+    """Bring pixels brighter than full back into range without changing their
+    colour: the whole pixel is scaled by its largest component, in place.
+
+    Clipping R, G and B separately would shift the colour of a saturated pixel
+    (a dark blue with a little red turns pink as blue stops growing and red
+    does not), so a channel would no longer look like its own colour.
+    """
+    peak = canvas.max(axis=-1, keepdims=True)
+    np.divide(canvas, peak, out=canvas, where=peak > 1.0)
+    return canvas
+
+
 def composite(channels: list, brightness: float = 1.0) -> np.ndarray:
-    """Additive colour composite, float (h, w, 3) in 0..1 before clipping.
+    """Additive colour composite, float (h, w, 3) in 0..1.
 
     channels: [(coverage 0..1, (r, g, b) 0..255, opacity)]; as the GUI, the sum
-    is scaled by brightness / number of channels.
+    is scaled by brightness / number of channels, and pixels past full keep
+    their colour (keep_hue).
     """
     h, w = channels[0][0].shape
     canvas = np.zeros((h, w, 3), dtype=np.float32)
@@ -402,7 +416,7 @@ def composite(channels: list, brightness: float = 1.0) -> np.ndarray:
         for i in range(3):
             if col[i]:
                 canvas[..., i] += cov * col[i]
-    return canvas * (brightness / len(channels))
+    return keep_hue(canvas * (brightness / len(channels)))
 
 
 def fill_mask(canvas: np.ndarray, labels: np.ndarray, alpha: float) -> None:

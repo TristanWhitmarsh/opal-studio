@@ -49,6 +49,7 @@ from PySide6.QtCore import QRectF
 from PySide6.QtGui import QImage
 
 from opal_studio.channel_model import Channel
+from opal_studio.core.render import keep_hue
 from opal_studio.image_loader import (
     ImageData, TileCache, ZarrV3Array, get_tile, _get_yx, _slice_array,
 )
@@ -345,7 +346,7 @@ def _render_viewport_rgb(cache: TileCache, img: ImageData, channels: List[Channe
             norm = np.clip((od - lo) / (hi - lo + 1e-9), 0.0, 1.0)
             col = np.array([stain.color.redF(), stain.color.greenF(),
                             stain.color.blueF()], dtype=np.float32)
-            rgb8 = (np.clip(norm[..., None] * col * brightness, 0.0, 1.0)
+            rgb8 = (np.clip(keep_hue(norm[..., None] * col * brightness), 0.0, 1.0)
                     * 255).astype(np.uint8)
         except Exception as exc:                # never lose the view over this
             print(f"[Opal] deconvolution render failed: {exc}")
@@ -463,7 +464,8 @@ def _render_viewport_multichannel(
             layer_cache.prune({id(c) for c in intensity_channels})
 
     # Apply the global brightness scale onto a private copy (cache stays clean).
-    canvas = intensity_sum * scale
+    # Pixels past full keep their colour rather than clipping per component.
+    canvas = keep_hue(intensity_sum * scale)
 
     # ── Mask / cell / type overlays (alpha-blended, painted on top) ──────────
     mask_channels = [c for c in channels
@@ -581,9 +583,13 @@ def _render_multichannel(
     h, w = 0, 0
     canvas = None
 
+    hue_kept = False
     for ch in sorted(channels, key=_composite_order):
         if getattr(ch, 'is_region', False):
             continue
+        if canvas is not None and not hue_kept and _composite_order(ch) >= 2:
+            keep_hue(canvas)        # intensity done: bring it into range before masks
+            hue_kept = True
         if (ch.is_mask or ch.is_cell_mask or ch.is_type_mask) and ch.mask_data is not None:
             ds = img.levels[level_idx].downsample
             sy = slice(int(vy.start * ds), int(vy.stop * ds))
@@ -608,6 +614,8 @@ def _render_multichannel(
 
     if canvas is None:
         canvas = np.zeros((max(1, out_h), max(1, out_w), 3), dtype=np.float32)
+    elif not hue_kept:
+        keep_hue(canvas)
 
     np.clip(canvas, 0.0, 1.0, out=canvas)
     rgba = np.zeros((canvas.shape[0], canvas.shape[1], 4), dtype=np.uint8)
