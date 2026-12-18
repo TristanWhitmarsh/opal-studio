@@ -109,8 +109,13 @@ def run_umap(
     data: np.ndarray,
     n_neighbors: int = 15,
     min_dist: float = 0.1,
+    random_state: int | None = None,
 ) -> np.ndarray | None:
-    """Run UMAP on *data* and return 2-D embedding, or None if umap-learn is absent."""
+    """Run UMAP on *data* and return 2-D embedding, or None if umap-learn is absent.
+
+    With a *random_state* the embedding is repeatable (UMAP then runs single-threaded);
+    with None it is not.
+    """
     try:
         import umap as umap_lib
     except ImportError:
@@ -123,5 +128,6 @@ def run_umap(
         n_components=2,
         n_neighbors=actual_neighbors,
         min_dist=min_dist,
+        random_state=random_state,
     )
     return reducer.fit_transform(data)
