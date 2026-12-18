@@ -111,7 +111,7 @@ def normalize_data(data, method="zscore", cofactor=5, skewness_threshold=1):
     raise ValueError(f"Unknown normalization method: {method}")
 
 
-def run_leiden(data, resolution=0.5):
+def run_leiden(data, resolution=0.5, seed=0):
     """Leiden community detection on a k-NN graph.
 
     Parameters
@@ -119,6 +119,8 @@ def run_leiden(data, resolution=0.5):
     data : ndarray, shape (n_cells, n_channels)
     resolution : float
         Higher values yield more (smaller) clusters.
+    seed : int
+        Random seed of the neighbour graph and of the Leiden algorithm.
 
     Returns
     -------
@@ -128,8 +130,8 @@ def run_leiden(data, resolution=0.5):
     import scanpy as sc
 
     adata = sc.AnnData(data.astype(np.float32))
-    sc.pp.neighbors(adata)
-    sc.tl.leiden(adata, resolution=resolution)
+    sc.pp.neighbors(adata, random_state=seed)
+    sc.tl.leiden(adata, resolution=resolution, random_state=seed)
     labels = adata.obs["leiden"].astype(int).values
     n_clusters = len(np.unique(labels))
     logger.info("Leiden: %d clusters (resolution=%.2f)", n_clusters, resolution)
@@ -175,13 +177,15 @@ def run_dbscan(data, eps=None, min_samples=10):
     return labels, n_clusters
 
 
-def run_kmeans(data, n_clusters=5):
+def run_kmeans(data, n_clusters=5, seed=0):
     """K-Means clustering.
 
     Parameters
     ----------
     data : ndarray, shape (n_cells, n_channels)
     n_clusters : int
+    seed : int
+        Random seed of the initialisation.
 
     Returns
     -------
@@ -190,7 +194,7 @@ def run_kmeans(data, n_clusters=5):
     """
     from sklearn.cluster import KMeans
 
-    km = KMeans(n_clusters=n_clusters, random_state=0, n_init=10)
+    km = KMeans(n_clusters=n_clusters, random_state=seed, n_init=10)
     labels = km.fit_predict(data)
     logger.info("KMeans: %d clusters", n_clusters)
     return labels, n_clusters
@@ -248,7 +252,7 @@ def run_phenograph(data, k=30):
     return labels, n_clusters
 
 
-def run_flowsom(data, xdim=10, ydim=10, n_clusters=10):
+def run_flowsom(data, xdim=10, ydim=10, n_clusters=10, seed=42):
     """FlowSOM-style clustering (Van Gassen et al., 2015).
 
     Step 1 – SOM quantisation: MiniBatchKMeans with (xdim * ydim) nodes
@@ -263,6 +267,8 @@ def run_flowsom(data, xdim=10, ydim=10, n_clusters=10):
         SOM grid dimensions (default 10 x 10 = 100 nodes).
     n_clusters : int
         Number of metaclusters to produce (default 10).
+    seed : int
+        Random seed of the SOM quantisation.
 
     Returns
     -------
@@ -274,7 +280,7 @@ def run_flowsom(data, xdim=10, ydim=10, n_clusters=10):
     n_nodes = min(xdim * ydim, len(data))
     n_meta  = min(n_clusters, n_nodes)
 
-    som = MiniBatchKMeans(n_clusters=n_nodes, random_state=42, n_init=3)
+    som = MiniBatchKMeans(n_clusters=n_nodes, random_state=seed, n_init=3)
     cell_to_node = som.fit_predict(data)
 
     meta = AgglomerativeClustering(n_clusters=n_meta)
